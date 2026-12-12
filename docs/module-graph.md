@@ -866,7 +866,7 @@ graph LR
     storage_job_store_collections --> admission_policy
     storage_job_store_collections --> models_crawl_policy
     storage_job_store_collections --> models_json_value
-    storage_job_store_collections --> runtime_process_state
+    storage_job_store_collections --> storage_url_admission_memo
     storage_job_store_collections --> host_policy
     storage_job_store_collections --> normalized_url
     storage_job_store_collections --> url_redaction
@@ -958,6 +958,9 @@ graph LR
     storage_result_store --> host_policy
     storage_safe_db --> runtime_process_state
     storage_sqlite_store --> runtime_process_state
+    storage_url_admission_memo --> runtime_process_state
+    storage_url_admission_memo --> host_policy
+    storage_url_admission_memo --> normalized_url
     storage_watch_store --> config_env
     storage_watch_store --> models_content_validators
     storage_watch_store --> models_watch_state
@@ -1069,9 +1072,7 @@ graph LR
     transport_browser_targets --> host_policy
     transport_browser_targets --> normalized_url
     transport_cache --> runtime_process_state
-    transport_cache --> transport_cookie_jar
     transport_cache --> transport_freshness
-    transport_cache --> normalized_url
     transport_cache_control --> _time
     transport_cffi_transport --> runtime_resource_lifecycle
     transport_cffi_transport --> safety_bounded_io
@@ -1241,6 +1242,7 @@ graph LR
     transport_http_cache --> models_result_factory
     transport_http_cache --> models_taxonomy
     transport_http_cache --> transport_cache_control
+    transport_http_cache --> transport_content_cache
     transport_http_cache --> transport_content_cache_key
     transport_http_cache --> transport_fetch_policy
     transport_http_cache --> transport_http_response
