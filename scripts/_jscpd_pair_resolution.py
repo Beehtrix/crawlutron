@@ -4,7 +4,7 @@ import argparse
 import json
 import subprocess
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Mapping
 from pathlib import Path
 from typing import cast
 
@@ -46,19 +46,27 @@ TREE_ROOTS = {
 }
 
 
-# `.jscpd.json` decides which files this gate never sees; one added glob hides a
-# clone. The gate holds this set; widening it is a deliberate edit.
+# `.jscpd.json` decides which files this gate never sees; one added glob hides a clone.
+# The gate holds this table, so each suppressed glob carries its reason and a pinned minimum.
 PROFILE_PATHS = {"all": tuple(root for roots in TREE_ROOTS.values() for root in roots)}
+#: glob -> (reason, least sources it must hide). Each pin is a floor under a measured
+#: count (2026-12-12, floor 2/30); a pin above the tree's real count reds as stale scope.
+IGNORE_RULES: dict[str, tuple[str, int]] = {
+    "**/__pycache__/**": ("build artifacts, not source", 0),
+    "**/.pytest_cache/**": ("pytest cache, not source", 0),
+    "**/node_modules/**": ("vendored third-party tree, not source", 0),
+    "**/.git/**": ("git metadata, not source", 0),
+    "**/packages/core/src/crawlutron/storage/migrations/**": ("generated DDL snapshots", 25),
+    # The debt #1757 U1b burns. Until it does, the row must show what it hides.
+    "tests/**": ("test boilerplate duplicates at floor 2/30", 1100),
+}
+
+SANCTIONED_IGNORE_GLOBS = tuple(IGNORE_RULES)
 
 
-SANCTIONED_IGNORE_GLOBS = (
-    "**/__pycache__/**",  # build artifacts, not source
-    "**/.pytest_cache/**",  # pytest cache, not source
-    "**/node_modules/**",  # vendored third-party tree, not source
-    "**/.git/**",  # git metadata, not source
-    "**/packages/core/src/crawlutron/storage/migrations/**",  # generated DDL snapshots
-    "tests/**",  # test files have boilerplate duplicates at floor 2/30
-)
+def declared_hiding_rules() -> tuple[tuple[str, str, int], ...]:
+    """The rows that suppress declared source, each with a pinned source minimum."""
+    return tuple((glob, reason, minimum) for glob, (reason, minimum) in IGNORE_RULES.items() if minimum > 0)
 
 
 def _reject_source_masking(ignore: list[str]) -> None:
@@ -95,10 +103,11 @@ def _validate_scan_config(path: Path) -> None:
     if tuple(ignore) != SANCTIONED_IGNORE_GLOBS:
         added = sorted(set(ignore) - set(SANCTIONED_IGNORE_GLOBS))
         removed = sorted(set(SANCTIONED_IGNORE_GLOBS) - set(ignore))
+        drift = "the rows are out of order" if not added and not removed else "the two tables differ"
         raise ValueError(
-            f"{path.name} ignore list is not the sanctioned set "
-            f"(added={added}, removed={removed}); the sanctioned globs live in "
-            f"jscpd_gate.SANCTIONED_IGNORE_GLOBS"
+            f"{path.name} ignore list is not the sanctioned table "
+            f"(added={added}, removed={removed}, so {drift}); one glob, one reason and one "
+            f"pinned minimum live in scripts._jscpd_pair_resolution.IGNORE_RULES"
         )
 
 
@@ -149,6 +158,7 @@ def jscpd_report(
     threshold: int = 0,
     fail_on_empty: bool = False,
     paths: tuple[str, ...] = (),
+    config: Path | None = None,
 ) -> JscpdReport | None:
     """Run jscpd over one root at one (lines, tokens) floor and parse the report -- the
     ONE place that knows how to invoke jscpd. ``paths`` scans several roots in one
@@ -159,7 +169,7 @@ def jscpd_report(
         command = [
             require_repo_tool(SERVICE_ROOT, "jscpd"),
             "--config",
-            str(CONFIG_PATH),
+            str(config or CONFIG_PATH),
             "-f",
             "python",
             "--min-lines",
@@ -204,6 +214,112 @@ def _whole_tree_scan(floor: tuple[int, int], args: argparse.Namespace) -> JscpdR
     if report is None:
         raise OSError("jscpd found no sources under the whole repository")
     return report
+
+
+def _census_sources(floor: tuple[int, int], profile: str, ignore: list[str]) -> int:
+    """The sources one invocation sees under ``ignore``: the scope measurement's one door."""
+    with tempfile.TemporaryDirectory(prefix="jscpd-census-") as scratch:
+        config = Path(scratch) / "jscpd.json"
+        config.write_text(json.dumps({"ignore": ignore}), encoding="utf-8")
+        report = jscpd_report(
+            profile, floor, fail_on_empty=True, paths=_scanned_roots(profile), config=config
+        )
+    if report is None:
+        raise OSError("jscpd found no sources under the declared scan scope")
+    return int(report["statistics"]["total"]["sources"])
+
+
+def require_declared_scope(
+    verdict_sources: int,
+    census_sources: int,
+    measured: Mapping[str, int],
+) -> None:
+    """Refuse an ignore list that hides more than its declared rows account for.
+
+    ``measured`` is a caller contract, checked by name: a row with no measurement
+    would never have its pin read.
+    """
+    pinned = {glob for glob, _reason, _minimum in declared_hiding_rules()}
+    unmeasured = sorted(pinned - set(measured))
+    if unmeasured:
+        raise ValueError(
+            f"declared exemption {unmeasured[0]!r} was never measured, so its reason is untested"
+        )
+    attributed = sum(measured.values())
+    unattributed = census_sources - verdict_sources - attributed
+    if unattributed > 0:
+        raise ValueError(
+            f"{unattributed} source(s) are hidden by no single declared row: a glob outside the "
+            f"table hides them, or two rows cover one region so each reveals only what the other "
+            f"still hides, and this gate's scope is not what it claims"
+        )
+    if unattributed < 0:
+        raise ValueError(
+            f"the verdict scan counted {-unattributed} fewer source(s) than the census scans "
+            f"with every sanctioned glob applied: per-row counts are disjoint, so the two scans "
+            f"disagree about the tree and neither is trustworthy"
+        )
+    for glob, reason, minimum in declared_hiding_rules():
+        hides = measured[glob]
+        if hides >= minimum:
+            continue
+        raise ValueError(
+            f"declared exemption {glob!r} hides {hides} source(s), below its pinned "
+            f"minimum {minimum} (reason: {reason}); the row no longer suppresses what it "
+            f"claims, so it is stale scope, not an exemption"
+        )
+    for glob, hides in measured.items():
+        if glob not in IGNORE_RULES:
+            raise ValueError(
+                f"measured exemption {glob!r} has no row in IGNORE_RULES, so its reason is unreadable"
+            )
+        if glob in pinned or hides <= 0:
+            continue
+        reason, minimum = IGNORE_RULES[glob]
+        raise ValueError(
+            f"declared exemption {glob!r} hides {hides} source(s) while pinning a minimum of "
+            f"{minimum} (reason: {reason}); a cache row that hides source is stale scope, not "
+            f"an exemption"
+        )
+
+
+def measure_declared_scope(
+    floor: tuple[int, int], profile: str, baseline: int, rows: tuple[str, ...]
+) -> dict[str, int]:
+    """What each named row hides: one scan per row, with only that glob dropped.
+
+    ``baseline`` is the source count the caller's own sanctioned scan already measured.
+    """
+    return {
+        glob: _census_sources(floor, profile, [kept for kept in SANCTIONED_IGNORE_GLOBS if kept != glob])
+        - baseline
+        for glob in rows
+    }
+
+
+def _unpinned_rows(pinned: Collection[str]) -> tuple[str, ...]:
+    """The rows that pin no minimum: they hide caches and vendored trees, never source."""
+    return tuple(glob for glob in IGNORE_RULES if glob not in set(pinned))
+
+
+def scope_census(floor: tuple[int, int], profile: str, baseline: int) -> tuple[int, dict[str, int]]:
+    """The ignore-free source count and what each row hides.
+
+    One bulk scan decides whether any unpinned row hides source; only then are those
+    rows swept one at a time, so a refusal can name the row that really does it.
+    """
+    census = _census_sources(floor, profile, [])
+    pinned = tuple(glob for glob, _reason, _minimum in declared_hiding_rules())
+    measured = measure_declared_scope(floor, profile, baseline, pinned)
+    unpinned = _unpinned_rows(pinned)
+    #: The bulk scan answers for the unpinned set as a whole: per-row counts are disjoint
+    #: marginals, so a zero here proves no unpinned row hides source and the sweep can skip.
+    without_unpinned = _census_sources(
+        floor, profile, [kept for kept in SANCTIONED_IGNORE_GLOBS if kept not in unpinned]
+    )
+    if without_unpinned > baseline:
+        measured.update(measure_declared_scope(floor, profile, baseline, unpinned))
+    return census, measured
 
 
 def _tree_of(duplicate: JscpdDuplicate, profile: str) -> str:

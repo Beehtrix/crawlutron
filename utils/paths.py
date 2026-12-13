@@ -250,15 +250,69 @@ def scan_roots(base: pathlib.Path = REPO_ROOT) -> tuple[str, ...]:
     return tuple(sorted(packages | (set(python_bearing_roots(base)) - containers)))
 
 
-def is_exempt(relative: str, value: str, exemptions: tuple[tuple[str, str, str], ...]) -> bool:
-    """True if a (path-pattern, allowed-substring) exemption row covers ``value``.
-    Shared by the string-drift invariant gates so their ``_exempt`` is one home."""
-    for pattern, allowed, _justification in exemptions:
-        path = pathlib.PurePosixPath(relative)
-        if path == pathlib.PurePosixPath(pattern) or path.match(pattern):
-            if allowed in value:
-                return True
-    return False
+#: The ``allowed`` spelling of a row that exempts every value in one file.
+WHOLE_FILE = "\x00whole-file\x00"
+
+
+#: Every fnmatch wildcard: a segment carrying one is not a literal segment.
+_WILDCARDS = frozenset("*?[]")
+
+
+def _refuse_unmatchable(pattern: str, allowed: str, justification: str) -> None:
+    """Refuse the row shapes that exempt nothing or everything: an empty substring, a
+    whole-file sentinel spelled with padding or carrying a NUL, a pattern with no
+    literal segment, an empty justification, and a pattern that names no path.
+    """
+    if allowed != WHOLE_FILE and not allowed.strip():
+        raise ValueError(
+            f"exemption row for {pattern!r} has an empty allowed substring, which matches "
+            f"every value; spell it WHOLE_FILE to exempt the whole file on purpose"
+        )
+    if allowed != WHOLE_FILE and "\x00" in allowed:
+        raise ValueError(
+            f"exemption row for {pattern!r} carries a NUL in its match value, which no source "
+            f"line can contain, so it exempts nothing; spell WHOLE_FILE exactly or name a value"
+        )
+    if not pattern.strip():
+        raise ValueError(
+            f"exemption row {pattern!r} names no path: match() refuses an empty pattern, "
+            f"so the row can never exempt anything; name the path it is about"
+        )
+    if not any(segment and _WILDCARDS.isdisjoint(segment) for segment in pattern.split("/")):
+        raise ValueError(
+            f"exemption row {pattern!r} has no literal path segment, so it exempts the "
+            f"whole tree; name the directory or file the row is about"
+        )
+    if not justification.strip():
+        raise ValueError(
+            f"exemption row {pattern!r} has an empty justification, which both call sites "
+            f"read as 'not exempt'; state the reason the row exists"
+        )
+
+
+@cache
+def _validated_rows(
+    exemptions: tuple[tuple[str, str, str], ...],
+) -> tuple[tuple[str, str, str], ...]:
+    """The same table, refused whole: a bad row cannot hide behind a match."""
+    for row in exemptions:
+        _refuse_unmatchable(*row)
+    return exemptions
+
+
+def is_exempt(relative: str, value: str, exemptions: tuple[tuple[str, str, str], ...]) -> str | None:
+    """The justification of the row that exempts ``value`` in ``relative``, or None.
+
+    The table is validated once up front, so a malformed row is refused even when a
+    matching row comes first; a match always carries its stated reason.
+    """
+    path = pathlib.PurePosixPath(relative)
+    for pattern, allowed, justification in _validated_rows(exemptions):
+        if path != pathlib.PurePosixPath(pattern) and not path.match(pattern):
+            continue
+        if allowed == WHOLE_FILE or allowed in value:
+            return justification
+    return None
 
 
 def _import_root(name: str) -> pathlib.Path:

@@ -235,10 +235,17 @@ def _recorded_pid(path: Path) -> int | None:
 
 
 def _purge(status_dir: Path, entry_start: float) -> None:
+    """Delete status files older than the stale ceiling.
+
+    A file a sibling removed mid-sweep is a skip, not an error; any other error raises.
+    """
     ceiling = min(entry_start - 2.0, time.time() - STALE_SECONDS)
     for path in status_dir.iterdir():
-        if path.stat().st_mtime < ceiling:
-            path.unlink()
+        try:
+            if path.stat().st_mtime < ceiling:
+                path.unlink()
+        except FileNotFoundError:
+            continue
 
 
 def _publish(path: Path, text: str) -> None:

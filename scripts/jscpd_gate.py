@@ -1,7 +1,7 @@
 """A duplication gate that reports every duplicate at the floor and fails on any.
 
-There is no exemption surface: no content baseline, no import-skip. A duplicate is a
-finding; eliminating it is the only way through. The floor is the one knob.
+Every glob that keeps a file out of the scan is a declared row: it carries its reason
+and the least source count it must hide, and the gate prints the rows it applied.
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ from tests._support._jscpd_report_types import JscpdDuplicate
 CONFIG_PATH = resolver.CONFIG_PATH
 PRECOMMIT_CONFIG_PATH = resolver.PRECOMMIT_CONFIG_PATH
 PROFILE_PATHS = resolver.PROFILE_PATHS
+IGNORE_RULES = resolver.IGNORE_RULES
 SANCTIONED_IGNORE_GLOBS = resolver.SANCTIONED_IGNORE_GLOBS
 SERVICE_ROOT = resolver.SERVICE_ROOT
 TREE_ROOTS = resolver.TREE_ROOTS
@@ -29,7 +30,6 @@ jscpd_report = resolver.jscpd_report
 
 
 def configured_floor() -> tuple[int, int, float]:
-    """The hook's own (min-lines, min-tokens, threshold), read as one triple."""
     """The floor the pre-commit hook actually runs at, read from the hook itself.
 
     ``.pre-commit-config.yaml`` is the threshold source; :func:`_require_configured_floor`
@@ -73,6 +73,7 @@ def _require_configured_floor(args: argparse.Namespace) -> None:
 
 __all__ = [
     "CONFIG_PATH",
+    "IGNORE_RULES",
     "PRECOMMIT_CONFIG_PATH",
     "PROFILE_PATHS",
     "SANCTIONED_IGNORE_GLOBS",
@@ -134,6 +135,18 @@ def _run(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
+
+    # Scope is proved only on a run that could otherwise pass; the rows print after
+    # the proof, so a red run never announces scope it did not check.
+    census, measured = resolver.scope_census(floor, args.profile, sources)
+    try:
+        resolver.require_declared_scope(sources, census, measured)
+    except ValueError as refusal:
+        print(f"jscpd {args.profile}: {refusal}", file=sys.stderr)
+        return 1
+
+    for glob, (reason, _minimum) in IGNORE_RULES.items():
+        print(f"jscpd {args.profile}: declared exemption {glob} -- {reason}")
 
     print(
         f"jscpd {args.profile}: 0 pairs at {floor[0]} lines/{floor[1]} tokens, "
