@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import logging
 import time
+from collections.abc import AsyncGenerator
 from dataclasses import dataclass
 
 from crawlutron.config.settings import CrawlerSettings
@@ -46,18 +47,23 @@ from safe_url.url_redaction import redact_urls_in_text
 logger = logging.getLogger(__name__)
 
 
-# Module-level holder: bounded so a flood of 202s cannot spawn unbounded
-# concurrent crawls; loop-bound, rebuilt when the loop changes, width re-read from environ.
 @dataclass(frozen=True)
 class _SemaphoreHolder:
-    """The webhook semaphore, the loop it was built for, and the width it bounds."""
+    """One live semaphore with the loop that built it and the width it bounds."""
 
     semaphore: asyncio.Semaphore
     loop: asyncio.AbstractEventLoop | None
     width: int
 
 
-_SEMAPHORE_HOLDER: _SemaphoreHolder | None = None
+def _build_async_crawl_semaphore(loop: asyncio.AbstractEventLoop | None, width: int) -> _SemaphoreHolder:
+    """Build the holder for one width on one loop; the map is the only store."""
+    return _SemaphoreHolder(asyncio.Semaphore(width), loop, width)
+
+
+# Module-level holders, one per (loop, width): a semaphore's waiters belong to the loop
+# that parked them, so another loop's holder is never evicted from under its waiters.
+_SEMAPHORE_HOLDERS: dict[tuple[asyncio.AbstractEventLoop | None, int], _SemaphoreHolder] = {}
 
 
 def _webhook_crawl_width(crawl_settings: CrawlerSettings | None = None) -> int:
@@ -66,45 +72,38 @@ def _webhook_crawl_width(crawl_settings: CrawlerSettings | None = None) -> int:
     return webhook_crawl_width(held.global_concurrency)
 
 
-def _build_async_crawl_semaphore(crawl_settings: CrawlerSettings | None = None) -> asyncio.Semaphore:
-    """Construct the webhook-crawl semaphore at the configured or derived width.
-
-    The width is read on every build (not cached at import) so a reset re-reads
-    ``CRAWLUTRON_MAX_WEBHOOK_CONCURRENCY``; mirrors the pooled clients' late-bound ``build``.
-    """
-    return asyncio.Semaphore(_webhook_crawl_width(crawl_settings))
-
-
 def async_crawl_semaphore(crawl_settings: CrawlerSettings | None = None) -> asyncio.Semaphore:
-    """Return the webhook-crawl semaphore bound to the running event loop.
+    """Return the webhook-crawl semaphore for the caller's width on the running loop.
 
-    Lazily constructed (no event-loop dependency at import) and rebuilt whenever
-    the running loop or the caller-held width differs from the holder's.
+    Lazily constructed (no event-loop dependency at import), keyed by the running loop
+    and the width: a width on a loop keeps its holder, so its waiters keep their slots.
     """
-    global _SEMAPHORE_HOLDER
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         loop = None
     width = _webhook_crawl_width(crawl_settings)
-    holder = _SEMAPHORE_HOLDER
-    # Check-then-set is safe because asyncio is cooperative: one loop per thread
-    # runs this to completion between awaits -- nothing can interleave.
-    if holder is None or holder.loop is not loop or holder.width != width:
-        holder = _SemaphoreHolder(_build_async_crawl_semaphore(crawl_settings), loop, width)
-        _SEMAPHORE_HOLDER = holder
+    key = (loop, width)
+    holder = _SEMAPHORE_HOLDERS.get(key)
+    if holder is not None:
+        return holder.semaphore
+    # Prune a closed loop's holders only: they can never wake a waiter again. A live
+    # loop keeps its entries (asyncio is cooperative; one loop per thread runs this whole).
+    doomed = [k for k, held in _SEMAPHORE_HOLDERS.items() if held.loop is not None and held.loop.is_closed()]
+    for stale in doomed:
+        del _SEMAPHORE_HOLDERS[stale]
+    holder = _SEMAPHORE_HOLDERS[key] = _build_async_crawl_semaphore(loop, width)
     return holder.semaphore
 
 
 def _reset() -> None:
-    """Drop the webhook-crawl semaphore holder."""
-    global _SEMAPHORE_HOLDER
-    _SEMAPHORE_HOLDER = None
+    """Drop every width's webhook-crawl semaphore holder."""
+    _SEMAPHORE_HOLDERS.clear()
 
 
 def _has() -> bool:
-    """Whether a webhook-crawl semaphore holder is cached right now."""
-    return _SEMAPHORE_HOLDER is not None
+    """Whether any webhook-crawl semaphore holder is cached right now."""
+    return bool(_SEMAPHORE_HOLDERS)
 
 
 process_state.register(__name__, _reset, _has)
@@ -166,13 +165,14 @@ class _QueueWaitExceeded(Exception):
     """A queued crawl waited past its bound; the runner records FAILED with this text."""
 
 
+@contextlib.asynccontextmanager
 async def acquire_crawl_slot(
     payload: CrawlRequest, crawl_settings: CrawlerSettings | None = None
-) -> asyncio.Semaphore:
-    """Acquire a runner slot, bounded by the crawl's own budget.
+) -> AsyncGenerator[asyncio.Semaphore, None]:
+    """Hold one runner slot for the ``async with`` body, releasing it on exit.
 
-    A waiter must not wait forever behind another caller's crawl: the bound is what
-    this crawl itself may spend, so the queue never owns more time than the work.
+    The bound is what this crawl itself may spend, so a queue never owns more time
+    than the work; the door owns the release, so no consumer can leak a slot.
     """
     slot = async_crawl_semaphore(crawl_settings)
     wait_bound = job_batch_timeout_seconds(payload)
@@ -181,7 +181,10 @@ async def acquire_crawl_slot(
             await slot.acquire()
     except TimeoutError:
         raise _QueueWaitExceeded(f"crawl_queue_wait_exceeded after {wait_bound:.0f}s") from None
-    return slot
+    try:
+        yield slot
+    finally:
+        slot.release()
 
 
 async def _crawl_under_semaphore(
@@ -213,8 +216,7 @@ async def _crawl_under_semaphore(
         _heartbeat_claim(request_id, job_store, claim_token, claim_seconds, stop, abort)
     )
     try:
-        slot = await acquire_crawl_slot(payload, crawl_settings)
-        try:
+        async with acquire_crawl_slot(payload, crawl_settings):
             response_payload = await _crawl_and_build_response(
                 request_id,
                 payload,
@@ -226,8 +228,6 @@ async def _crawl_under_semaphore(
                 spill_store=spill_store,
                 delta_context=delta_context,
             )
-        finally:
-            slot.release()
     finally:
         stop.set()
         forward.cancel()
