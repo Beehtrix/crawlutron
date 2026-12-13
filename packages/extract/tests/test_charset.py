@@ -90,9 +90,132 @@ def test_lone_surrogate_bytes_fall_back_lossy():
 
 
 def test_unknown_charset_falls_back_lossy():
-    text, charset, flags = decode_content(b"hello", "text/plain; charset=xyzzy")
-    assert "charset_lossy" in flags
-    assert isinstance(text, str)
+    text, charset, flags = decode_content(b"caf\xe9", "text/plain; charset=xyzzy")
+    assert flags == ["charset_lossy"]
+    assert (text, charset) == ("caf\ufffd", "utf-8")
+
+
+def test_a_mis_declared_utf8_body_is_recovered_as_utf8():
+    """Mutation: retrying only the declared charset reds this; text turns mojibake.
+
+    `Ё` is U+0401, whose UTF-8 bytes (`D0 81`) are not valid windows-1252, so the declared
+    decode fails, the strict UTF-8 read wins losslessly, and no flag is set.
+    """
+    text, charset, flags = decode_content("café Ё ok".encode(), "text/html; charset=windows-1252")
+    assert text == "café Ё ok"
+    assert charset == "utf-8"
+    assert flags == []
+
+
+def test_a_declared_charset_keeps_its_decode_when_one_byte_is_invalid():
+    """Mutation: the old single ``except`` re-decoded as UTF-8 and reds this.
+
+    ``0x81`` is undefined in windows-1252, so the declared decode raises; the
+    retry must stay windows-1252 or ``0xE9`` degrades to a replacement char.
+    """
+    text, charset, flags = decode_content(b"caf\xe9 budget \x81 ok", "text/plain; charset=windows-1252")
+    assert text == "caf\u00e9 budget \ufffd ok"
+    assert charset == "windows-1252"
+    assert flags == ["charset_lossy"]
+
+
+def test_a_valid_body_in_a_non_utf_8_charset_stays_quiet():
+    """The quiet side of the matrix: a declared decode that succeeds sets no flag."""
+    text, charset, flags = decode_content(b"caf\xe9", "text/plain; charset=windows-1252")
+    assert (text, charset, flags) == ("caf\u00e9", "windows-1252", [])
+
+
+def test_a_dangling_multibyte_lead_byte_keeps_the_declared_charset():
+    """A truncated shift_jis lead byte is replaced where it stands.
+
+    Mutation: re-reading the whole body as UTF-8 reds this, because the valid
+    ``\x82\xa0`` pair then costs two replacement chars instead of one character.
+    """
+    text, charset, flags = decode_content(b"\x82\xa0\x81", "text/plain; charset=shift_jis")
+    assert (text, charset, flags) == ("\u3042\ufffd", "shift_jis", ["charset_lossy"])
+
+
+def test_a_utf_32le_bom_is_read_as_utf_32_not_utf_16():
+    """Mutation: without the UTF-32 row ``FF FE 00 00`` matches ``FF FE``.
+
+    The UTF-16 read keeps the interleaved NULs and reports a charset the body was
+    never encoded in.
+    """
+    text, charset, _flags = decode_content(b"\xff\xfe\x00\x00h\x00\x00\x00i\x00\x00\x00", "text/plain")
+    assert (text, charset) == ("hi", "utf-32-le")
+
+
+def test_a_utf_32be_bom_is_read_as_utf_32_be():
+    """Mutation: deleting the UTF-32 rows falls through to a lossy UTF-8 read."""
+    text, charset, _flags = decode_content(b"\x00\x00\xfe\xff\x00\x00\x00h\x00\x00\x00i", "text/plain")
+    assert (text, charset) == ("hi", "utf-32-be")
+
+
+def test_an_unknown_declared_charset_reports_the_charset_it_used():
+    """Mutation: returning the declared name reds this; the body is decoded UTF-8.
+
+    A name the codec registry refuses never decoded anything, so reporting it hands
+    the caller a charset it cannot reproduce; `caf\xe9\xff` proves what came out.
+    """
+    text, charset, flags = decode_content(b"caf\xe9\xff", "text/plain; charset=xyzzy")
+    assert (text, charset, flags) == ("caf\ufffd\ufffd", "utf-8", ["charset_lossy"])
+
+
+def test_a_truncated_utf_16_bom_body_is_not_re_read_as_utf_8():
+    """Mutation: retrying strict UTF-8 for a BOM-derived charset reds this.
+
+    An odd-length UTF-16 body fails its declared decode, and ASCII UTF-16 is valid UTF-8
+    (every high byte is 0x00), so a blind retry would label NUL-interleaved text `utf-8`.
+    """
+    text, charset, flags = decode_content(b"\xff\xfe" + b"h\x00e\x00l\x00l", "text/plain")
+    assert charset == "utf-16-le"
+    assert text.startswith("hel")
+    assert flags == ["charset_lossy"]
+
+
+def test_a_wide_charset_alias_is_not_re_read_as_utf_8():
+    """Mutation: comparing the declared name without canonicalizing reds this.
+
+    `UTF-16LE` is not the spelling `_WIDE_CHARSETS` holds, and ASCII UTF-16 is valid UTF-8,
+    so an exact-name guard relabels NUL-interleaved text `utf-8` with no flag.
+    """
+    text, charset, flags = decode_content(b"h\x00e\x00l", "text/plain; charset=UTF-16LE")
+    assert charset == "utf-16le"
+    assert text.startswith("he")
+    assert flags == ["charset_lossy"]
+
+
+def test_a_declared_wide_charset_that_fails_is_not_re_read_as_utf_8():
+    """Mutation: deleting ``or canonical in _WIDE_CHARSETS`` reds this.
+
+    No BOM names the encoding here, so only the wide-set guard keeps the declared decode;
+    its quiet side is the same declaration over a body that decodes cleanly.
+    """
+    text, charset, flags = decode_content("hello".encode("utf-16-le") + b"\x00", "text/plain; charset=utf-16")
+    assert charset == "utf-16"
+    assert text.startswith("hello")
+    assert flags == ["charset_lossy"]
+    quiet = decode_content("hello".encode("utf-16-le"), "text/plain; charset=utf-16")
+    assert quiet == ("hello", "utf-16", [])
+
+
+def test_a_binary_codec_name_is_not_a_charset():
+    """Mutation: dropping the ``LookupError`` guard raises out of here.
+
+    ``hex`` and ``base64`` are registered codecs but not text ones: the registry
+    refuses both at lookup, so no decoder of either ever runs.
+    """
+    assert decode_content(b"616263", "text/plain; charset=hex") == ("616263", "utf-8", [])
+    assert decode_content(b"hello", "text/plain; charset=base64") == ("hello", "utf-8", [])
+
+
+def test_a_codec_that_refuses_to_decode_falls_back_to_utf8():
+    """Mutation: dropping ``ValueError`` from the decode guard raises out of here.
+
+    ``undefined`` is a registered codec that raises a bare ``UnicodeError`` (a
+    ``ValueError``) instead of decoding, so the name is replaced rather than escaping.
+    """
+    assert decode_content(b"\xff", "text/html; charset=undefined") == ("\ufffd", "utf-8", ["charset_lossy"])
 
 
 def test_lying_charset_header_does_not_raise():
@@ -113,6 +236,13 @@ def test_extract_reports_charset_in_metadata():
     result = extract(b"\xef\xbb\xbfhello", "text/plain; charset=utf-8")
     assert result.metadata["charset"] == "utf-8"
     assert result.text == "hello"
+
+
+def test_extract_reports_the_charset_it_decoded_with():
+    """Mutation: the old fallback reds this, reporting windows-1252 over UTF-8 text."""
+    result = extract(b"caf\xe9 budget \x81 ok", "text/html; charset=windows-1252")
+    assert result.metadata["charset"] == "windows-1252"
+    assert "caf\u00e9" in result.text
 
 
 def test_extract_charset_field_matches_resolved():

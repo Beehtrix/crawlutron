@@ -31,12 +31,48 @@ class _TailOnly(list):
         raise AssertionError("the end tag counted frames in the open order")
 
 
+def test_closing_a_kept_frame_never_reopens_the_withheld_body():
+    """Mutation: scanning the kept frames for a refused one reds this; the body leaks.
+
+    `</span>` closes the span by position and the refused nav inside it, so its body
+    stays out of `text` while the long run of divs that follows still unwinds.
+    """
+    ext = _HTMLExtractor(ExtractLimits())
+    doc = "<div>" * 49 + "<span>" + '<div role="navigation">' + "SECRETNAV</div></span>"
+    ext.feed(doc + "</div>" * 49)
+    ext.close()
+    assert "SECRETNAV" not in ext.result()["text"]
+    assert ext._open_order == []
+    assert ext._refused.by_tag == {}
+    assert ext._boilerplate_depth == 0
+
+
+def test_a_capped_run_closes_every_counter_it_opened():
+    """Mutation: counting a refused frame reds this; the trailing body is swallowed.
+
+    Ten refused frames closed by ten end tags must release the four kept ones, so the
+    paragraph after the run is never silenced by a phantom depth.
+    """
+    extractor = _HTMLExtractor(ExtractLimits(max_dom_depth=4))
+    extractor.feed("<nav>" * 10 + "</nav>" * 10 + "<p>after</p>")
+    extractor.close()
+    assert "after" in extractor.result()["text"]
+
+
+def test_the_open_stack_never_exceeds_the_declared_depth():
+    """Mutation: flagging after the push reds this; ten frames would land, not four."""
+    extractor = _HTMLExtractor(ExtractLimits(max_dom_depth=4))
+    extractor.feed("<div>" * 10)
+    assert len(extractor._open_order) == 4
+    assert extractor.result()["truncated"] is True
+
+
 def test_the_pop_never_scans_the_open_order():
     """A closing tag reaches its frame through the index, never through the order (#1948)."""
     openers = 50
     html = "<div>" * openers + "<p>" * openers + "</div>" * openers
     split = html.index("</div>")
-    extractor = _HTMLExtractor(ExtractLimits())
+    extractor = _HTMLExtractor(ExtractLimits(max_dom_depth=2 * openers))
     extractor.feed(html[:split])
     extractor._open_order = _TailOnly(extractor._open_order)
     extractor.feed(html[split:])
@@ -45,10 +81,13 @@ def test_the_pop_never_scans_the_open_order():
 
 
 def test_each_end_tag_examines_only_the_frames_it_closes():
-    """The pop costs the frames it actually closes: a counting probe, not a clock (#1948)."""
+    """The pop costs the frames it actually closes: a counting probe, not a clock (#1948).
+
+    The limit admits the fixture so the walk is measured, not the depth cap (#1671).
+    """
     openers = 1000
     html = "<div>" * openers + "<p>" * openers + "</div>" * openers
-    extractor = _HTMLExtractor(ExtractLimits())
+    extractor = _HTMLExtractor(ExtractLimits(max_dom_depth=2 * openers))
     split = html.index("</div>")
     extractor.feed(html[:split])
     before = extractor._open_frames_examined
