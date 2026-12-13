@@ -1,0 +1,35 @@
+name: labels
+
+# Tag an issue from its own structured fields and title, writing only the
+# labels derived in .github/labels.yml. A hand-set label is never removed.
+on:
+  issues:
+    types: [opened, edited, reopened]
+  workflow_dispatch:
+    inputs:
+      issue-number:
+        description: Issue number to tag
+        required: true
+permissions:
+  contents: read
+  issues: write
+concurrency:
+  group: labels-${{ github.event.issue.number || inputs.issue-number }}
+  cancel-in-progress: false
+jobs:
+  tag:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Tag the issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue-number }}
+        # The runner image ships no python3-yaml (libyaml-dev only), so the
+        # parser comes from the repo pin rather than being assumed.
+        run: uv run --no-project --python 3.12 --with pyyaml==6.0.4 python -m scripts.labels --issue "$ISSUE_NUMBER"

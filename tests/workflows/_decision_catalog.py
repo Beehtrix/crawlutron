@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from scripts.pin_verify import load_registry, pin_sha
 from tests.workflows._door import effective_marker, marker_default, selected_rows
 from tests.workflows._model import PermissionLevel, PermissionScope, workflow
 from tests.workflows._registry import Decision, decision
@@ -91,6 +92,36 @@ def test_scorecard_runs_on_a_schedule_and_writes_findings() -> None:
     item = workflow("scorecard")
     assert "schedule" in item.on_
     assert item.jobs["analysis"].permissions.get(PermissionScope.SECURITY_EVENTS) == PermissionLevel.WRITE
+
+
+@decision("labels", Decision.ISSUE_TAGGING, jobs=("tag",))
+def test_issue_edits_tag_with_the_narrow_write_scope() -> None:
+    """An issue event or a manual dispatch tags one issue; no other scope may write.
+
+    Kills a mutant that adds `pull-requests: write`: a tagger that can edit PRs reaches beyond its job.
+    """
+    item = workflow("labels")
+    issues = item.on_["issues"]
+    assert isinstance(issues, dict)
+    assert set(issues["types"]) == {"opened", "edited", "reopened"}
+    dispatch = item.on_["workflow_dispatch"]
+    assert isinstance(dispatch, dict)
+    assert list(dispatch["inputs"]) == ["issue-number"]
+    assert set(item.permissions) == {PermissionScope.ISSUES, PermissionScope.CONTENTS}
+    assert item.permissions.get(PermissionScope.CONTENTS) == PermissionLevel.READ
+    job = item.jobs["tag"]
+    assert len(job.steps) == 3, "a checkout, the provisioned uv, and one tagger run"
+    provision = job.steps[1]
+    pin = load_registry()["astral-sh/setup-uv"]
+    assert str(provision.uses) == f"astral-sh/setup-uv@{pin_sha(pin)}", (
+        "the tagger's uv comes from the one registry pin, never a hand-typed sha"
+    )
+    tagger = job.step_named("Tag the issue")
+    assert job.steps.index(provision) < job.steps.index(tagger), "uv must be installed before it is run"
+    assert (tagger.run or "").strip() == (
+        "uv run --no-project --python 3.12 --with pyyaml==6.0.4 python -m scripts.labels "
+        '--issue "$ISSUE_NUMBER"'
+    ), "the image ships no python3-yaml, so the parser is provisioned from the pin in pyproject.toml"
 
 
 @decision("weekly", Decision.MUTATION_RETIRED, jobs=())
