@@ -5,6 +5,7 @@ from typing import Annotated
 from pydantic import BaseModel, ConfigDict, Field
 
 from crawlutron.models.numeric_knob import NumericInt
+from crawlutron.vocabulary.limits import DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT
 
 
 class SearchRequest(BaseModel):
@@ -22,8 +23,8 @@ class SearchRequest(BaseModel):
         Field(
             ge=1,
             le=100,
-            description="Maximum results to return. Defaults to the server setting "
-            "CRAWLUTRON_SEARCH_LIMIT_DEFAULT and is clamped to "
-            "CRAWLUTRON_SEARCH_LIMIT_MAX.",
+            description="Maximum results to return. Defaults to the engine's "
+            f"page size of {DEFAULT_SEARCH_LIMIT}, clamped to its ceiling of "
+            f"{MAX_SEARCH_LIMIT}.",
         ),
     ] = None

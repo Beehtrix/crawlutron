@@ -313,11 +313,9 @@ async def test_webhook_log_paths_never_emit_a_secret(caplog, monkeypatch):
         )
         # Serialization-failure path (the strict door refuses non-finite).
         await webhooks.post_webhook(target, {"data": float("nan")})
-        # Oversized-payload path: a tiny cap forces the too-large log line.
-        monkeypatch.setenv("CRAWLUTRON_MAX_WEBHOOK_SIZE", "1")
-        from crawlutron.config.settings_cache import reset_cached_settings
-
-        reset_cached_settings()
+        # Oversized-payload path: a tiny cap forces the too-large log line. The
+        # cap is engine sizing now, so the seam is the accessor, not an env key.
+        monkeypatch.setattr(webhooks, "max_webhook_size", lambda: 1)
         await webhooks.post_webhook(target, {})
         # Delivery-failure path: the receiver refuses permanently.
         from tests._webhook_doubles import record_webhook_delivery

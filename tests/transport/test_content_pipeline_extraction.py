@@ -8,17 +8,17 @@ from __future__ import annotations
 import threading
 
 import crawlutron_extract
-from crawlutron.config.settings import CrawlerSettings
 from crawlutron.transport.content_pipeline import ExtractionJob, extract_sync
 from crawlutron_extract import Extraction
 from crawlutron_extract.limits import ExtractLimits
 from tests._office_container_harnesses import DOCX_TYPE, _make_docx
 
-#: Caps no default carries, so the assertion can only pass from the settings.
-_CAPPED = CrawlerSettings(extraction_max_markdown=4_321, extraction_pdf_page_chars=987)
+#: Sentinels no package default carries, so the assertion can only pass from the read.
+_CAPPED_MARKDOWN = 4_321
+_CAPPED_PDF_CHARS = 987
 
 
-def _job(content: bytes, settings: CrawlerSettings | None = None) -> ExtractionJob:
+def _job(content: bytes) -> ExtractionJob:
     """One DOCX through the shared pipeline, in the shape both strategies build."""
     return ExtractionJob(
         content=content,
@@ -27,7 +27,6 @@ def _job(content: bytes, settings: CrawlerSettings | None = None) -> ExtractionJ
         final_url=None,
         default_method="office",
         markdown=True,
-        settings=settings,
     )
 
 
@@ -40,8 +39,12 @@ def test_a_real_docx_through_the_pipeline_keeps_its_text():
     assert extracted.extraction_method == "office"
 
 
-def test_extract_sync_hands_the_settings_caps_to_the_document_pool(monkeypatch):
-    """The parse runs on the document pool with the caps this crawl resolved."""
+def test_extract_sync_hands_the_engine_caps_to_the_document_pool(monkeypatch):
+    """The parse runs on the document pool with the engine's caps.
+
+    Kills the mutant that passes ``ExtractLimits()`` instead of the constants:
+    the sentinels below are read from the module, not from the package defaults.
+    """
     seen: list[tuple[str, object]] = []
 
     def parse(body: bytes, content_type: str, *, url: str | None = None, limits: object = None) -> Extraction:
@@ -49,11 +52,15 @@ def test_extract_sync_hands_the_settings_caps_to_the_document_pool(monkeypatch):
         return Extraction(text="kept")
 
     monkeypatch.setattr(crawlutron_extract, "extract", parse)
+    from crawlutron.transport import content_pipeline
 
-    extract_sync(_job(_make_docx(), settings=_CAPPED))
+    monkeypatch.setattr(content_pipeline, "DEFAULT_EXTRACTION_MAX_MARKDOWN", _CAPPED_MARKDOWN)
+    monkeypatch.setattr(content_pipeline, "DEFAULT_EXTRACTION_PDF_PAGE_CHARS", _CAPPED_PDF_CHARS)
+
+    extract_sync(_job(_make_docx()))
 
     assert len(seen) == 1, "the pipeline parse did not run once"
     assert seen[0][0].startswith("doc-parse"), "the pipeline bypassed the document pool"
-    assert seen[0][1] == ExtractLimits(max_markdown_chars=4_321, max_pdf_page_chars=987), (
-        "the pipeline dropped the caps this crawl resolved"
-    )
+    assert seen[0][1] == ExtractLimits(
+        max_markdown_chars=_CAPPED_MARKDOWN, max_pdf_page_chars=_CAPPED_PDF_CHARS
+    ), "the pipeline did not read the extraction caps"

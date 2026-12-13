@@ -16,21 +16,17 @@ import pytest
 from crawlutron.runtime.resource_budget import document_extraction_concurrency
 from crawlutron.transport import document as doc_mod
 from crawlutron.transport import extraction_offload as offload_mod
-from crawlutron.transport.content_pipeline import ExtractionJob, extract_sync
 from crawlutron.transport.extraction_offload import (
-    EXTRACTION_ADMISSION_FLAG,
     extract_off_loop,
-    extract_off_loop_sync,
 )
 from crawlutron_admit.task_scope import Grace, NamedRegistry, ScopeRefused, TaskScope
 from crawlutron_admit.values import Count, Duration
-from crawlutron_extract import Extraction, Quality
+from crawlutron_extract import Extraction
 from tests._async_harnesses import collected_loop_failures
 from tests._clocks import await_until
 from tests._extract_admission_harness import (
     BREACHED_DEADLINE,
     NO_BUDGET_SECONDS,
-    SHORT_CEILING,
     URL,
     await_extraction_quiescence,
     batch,
@@ -41,7 +37,6 @@ from tests._extract_admission_harness import (
     pdf_patch,
     probe_vacancy_after_a_withheld_refund,
     refuse_app_dns,
-    saturate,
     stubborn_quiescence_wait,
 )
 from tests._extract_stubs import fast_parse, stalled_parse
@@ -233,7 +228,8 @@ async def _assert_the_slots_stay_spent(capacity: int) -> None:
 async def test_a_timed_out_document_keeps_its_slot_until_its_thread_ends(monkeypatch):
     """The deadline frees the waiter: capacity stays spent until each thread ends."""
     refuse_app_dns(monkeypatch)
-    monkeypatch.setenv("CRAWLUTRON_EXTRACTION_DOC_TIMEOUT", str(BREACHED_DEADLINE))
+    monkeypatch.setattr(doc_mod, "DEFAULT_EXTRACTION_DOC_TIMEOUT", BREACHED_DEADLINE)
+    monkeypatch.setattr(offload_mod, "DEFAULT_EXTRACTION_DOC_TIMEOUT", BREACHED_DEADLINE)
     capacity = document_extraction_concurrency()
     release = threading.Event()
     with pdf_patch(pdf_client()), patch("crawlutron_extract.extract", stalled_parse(release)):
@@ -243,9 +239,6 @@ async def test_a_timed_out_document_keeps_its_slot_until_its_thread_ends(monkeyp
         finally:
             release.set()
         await await_extraction_quiescence("the abandoned parses never refunded their admission slots")
-        # The recovery round proves the slot returned, not that a 50 ms budget holds: run it
-        # under the default budget, or a loaded host crosses the breach deadline mid-parse.
-        monkeypatch.delenv("CRAWLUTRON_EXTRACTION_DOC_TIMEOUT", raising=False)
         with pdf_patch(pdf_client()), patch("crawlutron_extract.extract", fast_parse("recovered")):
             assert await _time_out_capacity(capacity) == ["recovered"] * capacity, (
                 "the slot did not come back when the abandoned thread ended"
@@ -399,63 +392,3 @@ async def test_a_healthy_parse_leaves_no_in_flight_parse(monkeypatch):
     assert result.text == "kept text"
     assert offload_mod.document_extraction_in_flight() == 0
     assert extraction_is_quiescent(), "the healthy path left an admission slot spent"
-
-
-async def test_a_parked_submission_gives_up_at_the_configured_acquire_ceiling(monkeypatch, caplog):
-    """A saturated gate refuses while every slot is still held, instead of parking forever."""
-    refuse_app_dns(monkeypatch)
-    monkeypatch.setenv("CRAWLUTRON_EXTRACTION_DOC_ACQUIRE_TIMEOUT", SHORT_CEILING)
-    capacity = document_extraction_concurrency()
-    entered: list[int] = []
-    release = asyncio.Event()
-    with saturate(entered, release, capacity):
-        admitted = batch(capacity)
-        await await_until(lambda: len(entered) == capacity, "the admitted extractions never fetched")
-        refused = await finish(doc_mod.extract_document_text(canonical(URL)), "the parked submission")
-        release.set()
-        assert list(await finish(admitted, "the admitted extractions")) == [""] * capacity
-    assert refused == "", "a refused admission must not report document text"
-    assert EXTRACTION_ADMISSION_FLAG in caplog.text, "the refusal was silent: no named log line"
-
-
-async def test_the_sync_door_refuses_at_the_ceiling_instead_of_blocking(monkeypatch):
-    """The blocking door gives up at the same ceiling instead of pinning its thread."""
-    refuse_app_dns(monkeypatch)
-    monkeypatch.setenv("CRAWLUTRON_EXTRACTION_DOC_ACQUIRE_TIMEOUT", SHORT_CEILING)
-    capacity = document_extraction_concurrency()
-    entered: list[int] = []
-    release = asyncio.Event()
-    with saturate(entered, release, capacity):
-        admitted = batch(capacity)
-        await await_until(lambda: len(entered) == capacity, "the admitted extractions never fetched")
-        refused = await finish(
-            asyncio.to_thread(extract_off_loop_sync, b"%PDF-1.7 body", "application/pdf"),
-            "the blocking sync door",
-        )
-        release.set()
-        await finish(admitted, "the admitted extractions")
-    assert refused.quality is Quality.FAILED, "a refused admission read as a parsed document"
-    assert refused.flags == [EXTRACTION_ADMISSION_FLAG], "the refusal carried no name"
-
-
-async def test_html_extraction_never_queues_behind_a_saturated_document_gate(monkeypatch):
-    """The HTML hot path parses on its own pool, so a PDF-saturated gate cannot defer it."""
-    refuse_app_dns(monkeypatch)
-    capacity = document_extraction_concurrency()
-    entered: list[int] = []
-    release = asyncio.Event()
-    job = ExtractionJob(
-        content=b"<html><body><p>hot path</p></body></html>",
-        content_type="text/html",
-        decoded="hot path",
-        final_url=canonical("http://example.com/page"),
-        default_method="http_html",
-        markdown=False,
-    )
-    with saturate(entered, release, capacity):
-        admitted = batch(capacity)
-        await await_until(lambda: len(entered) == capacity, "the admitted extractions never fetched")
-        extracted = await finish(asyncio.to_thread(extract_sync, job), "the HTML hot path")
-        release.set()
-        await finish(admitted, "the admitted documents")
-    assert extracted.text, "the HTML body yielded no text through the hot path"

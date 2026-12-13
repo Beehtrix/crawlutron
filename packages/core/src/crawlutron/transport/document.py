@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
-from typing import TYPE_CHECKING
 
 from crawlutron.transport.extraction_offload import (
     DocumentSlot,
@@ -17,11 +16,12 @@ from crawlutron.transport.extraction_offload import (
 from crawlutron.transport.httpx_transport import HttpxTransport
 from crawlutron.transport.redirect_walker import RedirectWalker
 from crawlutron.transport.timeouts import Timeouts
+from crawlutron.vocabulary.limits import (
+    DEFAULT_EXTRACTION_DOC_TIMEOUT,
+    document_admission_ceiling,
+)
 from crawlutron_extract import Extraction
 from safe_url.normalized_url import NormalizedUrl
-
-if TYPE_CHECKING:
-    from crawlutron.config.settings import CrawlerSettings
 
 _logger = logging.getLogger(__name__)
 
@@ -79,25 +79,18 @@ def _text_or_refusal(result: Extraction) -> str:
     return text
 
 
-def document_budget(
-    timeout_seconds: float | None, settings: CrawlerSettings | None
-) -> tuple[float | None, float | None]:
+def document_budget(timeout_seconds: float | None) -> tuple[float, float]:
     """The deadline and admission ceiling one document extraction runs under.
 
-    An explicit ``timeout_seconds`` is the deadline; held settings supply it
-    otherwise and always the ceiling. No settings defers both to the settings home.
+    An explicit timeout is the deadline; the ceiling is a fixed fraction of it.
     """
-    if settings is None:
-        return timeout_seconds, None
-    deadline = timeout_seconds if timeout_seconds is not None else settings.extraction_doc_timeout
-    return deadline, settings.extraction_doc_acquire_timeout
+    deadline = timeout_seconds if timeout_seconds is not None else DEFAULT_EXTRACTION_DOC_TIMEOUT
+    return deadline, document_admission_ceiling(deadline)
 
 
 async def extract_document_text(
     url: NormalizedUrl,
     timeout_seconds: float | None = None,
-    *,
-    settings: CrawlerSettings | None = None,
 ) -> str:
     """One document's text, fetched and extracted inside a single admission slot.
 
@@ -105,7 +98,7 @@ async def extract_document_text(
     carries the deadline, so the parse inherits what admission and the fetch left.
     """
 
-    deadline, ceiling = document_budget(timeout_seconds, settings)
+    deadline, ceiling = document_budget(timeout_seconds)
     slot = await reserve_document_slot(deadline, ceiling)
     if slot is None:
         return ""

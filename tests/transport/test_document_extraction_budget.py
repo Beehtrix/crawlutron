@@ -10,7 +10,6 @@ import asyncio
 import threading
 from unittest.mock import patch
 
-from crawlutron.config.settings import CrawlerSettings
 from crawlutron.runtime.resource_budget import document_extraction_concurrency
 from crawlutron.transport import document as doc_mod
 from crawlutron.transport import extraction_offload as offload_mod
@@ -19,9 +18,8 @@ from crawlutron.transport.extraction_offload import (
     EXTRACTION_DEADLINE_FLAG,
     extract_off_loop,
 )
-from crawlutron.transport.timeouts import Timeouts
 from crawlutron.vocabulary.limits import (
-    DEFAULT_EXTRACTION_DOC_ACQUIRE_TIMEOUT,
+    DEFAULT_EXTRACTION_DOC_ACQUIRE_FRACTION,
     DEFAULT_EXTRACTION_DOC_TIMEOUT,
 )
 from crawlutron_extract import Quality
@@ -92,7 +90,7 @@ async def test_a_parked_submission_gives_up_at_the_callers_own_budget(monkeypatc
 
 async def test_the_acquire_ceiling_still_bounds_a_generous_deadline(monkeypatch, caplog):
     """A short ceiling binds even under a long caller budget, and names itself in the log."""
-    monkeypatch.setenv("CRAWLUTRON_EXTRACTION_DOC_ACQUIRE_TIMEOUT", "0.2")
+    monkeypatch.setattr(offload_mod, "document_admission_ceiling", lambda d, _f=0.02: d * _f)
     refused = await _refused_at_the_callers_budget(monkeypatch, 5.0)
 
     assert refused.flags == [EXTRACTION_ADMISSION_FLAG]
@@ -127,7 +125,7 @@ async def test_a_parse_breach_and_an_admission_refusal_are_distinguishable(monke
 async def test_a_parked_submission_never_blocks_ambient_thread_work(monkeypatch):
     """A caller waiting for a slot occupies no thread: ambient work finishes first."""
     refuse_app_dns(monkeypatch)
-    monkeypatch.setenv("CRAWLUTRON_EXTRACTION_DOC_ACQUIRE_TIMEOUT", "4.0")
+    monkeypatch.setattr(offload_mod, "document_admission_ceiling", lambda d, _f=0.4: d * _f)
     capacity = document_extraction_concurrency()
     order: list[str] = []
     entered: list[int] = []
@@ -148,7 +146,7 @@ async def test_a_parked_submission_never_blocks_ambient_thread_work(monkeypatch)
 async def test_a_document_refusal_flag_reaches_the_log(monkeypatch, caplog):
     """A breached document parse is named in the log, never discarded on the way out."""
     refuse_app_dns(monkeypatch)
-    monkeypatch.setenv("CRAWLUTRON_EXTRACTION_DOC_TIMEOUT", str(BREACHED_DEADLINE))
+    monkeypatch.setattr(doc_mod, "DEFAULT_EXTRACTION_DOC_TIMEOUT", BREACHED_DEADLINE)
     release = threading.Event()
     with pdf_patch(pdf_client()), patch("crawlutron_extract.extract", stalled_parse(release)):
         try:
@@ -160,33 +158,7 @@ async def test_a_document_refusal_flag_reaches_the_log(monkeypatch, caplog):
     await await_extraction_quiescence("the abandoned document parse never refunded its admission slot")
 
 
-async def test_the_held_deadline_reaches_the_fetch_not_only_the_parse(monkeypatch):
-    """Held settings' deadline bounds the fetch too, not just the slot and the parse.
-
-    Killer mutant: pass the raw ``timeout_seconds`` to the fetch -- it then resolves its
-    read budget from the posture defaults and this spy records 11.5 for nothing.
-    """
-    refuse_app_dns(monkeypatch)
-    held = CrawlerSettings.from_mapping({"CRAWLUTRON_EXTRACTION_DOC_TIMEOUT": "11.5"})
-    resolved: list[float | None] = []
-    real_for_request = Timeouts.for_request
-
-    def _spy(timeout_seconds=None):
-        resolved.append(timeout_seconds)
-        return real_for_request(timeout_seconds)
-
-    monkeypatch.setattr(Timeouts, "for_request", _spy)
-    with pdf_patch(pdf_client()), patch("crawlutron_extract.extract", fast_parse("document")):
-        text = await finish(
-            doc_mod.extract_document_text(canonical(URL), settings=held), "the budgeted document"
-        )
-    assert text == "document", "the document did not reach the parse"
-    assert resolved[:1] == [11.5], f"the fetch resolved its budget from {resolved}, not the held deadline"
-    assert None not in resolved, "a hop fell back to the posture defaults inside the held deadline"
-
-
 async def test_a_saturated_gate_refuses_under_the_default_ceiling():
     """The default ceiling binds inside the default document budget, so the parse survives."""
-    assert DEFAULT_EXTRACTION_DOC_ACQUIRE_TIMEOUT < DEFAULT_EXTRACTION_DOC_TIMEOUT, (
-        "a ceiling at or above the document deadline can never bind first"
-    )
+    ceiling = DEFAULT_EXTRACTION_DOC_TIMEOUT * DEFAULT_EXTRACTION_DOC_ACQUIRE_FRACTION
+    assert ceiling < DEFAULT_EXTRACTION_DOC_TIMEOUT, "a ceiling at the deadline can never bind first"

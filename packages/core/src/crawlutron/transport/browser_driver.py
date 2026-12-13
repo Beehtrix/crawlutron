@@ -14,7 +14,6 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
-from crawlutron.config.env import get_env_int
 from crawlutron.models.browser_launch_failed import BrowserLaunchFailed
 from crawlutron.models.browser_profile_record import BrowserProfileRecord
 from crawlutron.models.screenshot_diagnostics import ScreenshotDiagnostics
@@ -65,8 +64,8 @@ logger = logging.getLogger(__name__)
 
 class BrowserDriver:
     """Owns the browser and does page work; the renderer decides what to ask for.
-    ``browser_factory`` (launcher), ``max_browser_renders`` (recycle bound) and
-    ``cache_dir`` (storage_state allowlist) default from settings, so the renderer builds one freely.
+    ``browser_factory`` (launcher) and ``cache_dir`` (storage_state allowlist)
+    default from settings; ``max_browser_renders`` is engine sizing, not a knob.
     """
 
     def __init__(
@@ -90,13 +89,7 @@ class BrowserDriver:
         # Kept for the launch decisions below: headless is the caller's, not the cache's.
         self._settings = settings
         self._max_browser_renders = (
-            max_browser_renders
-            if max_browser_renders is not None
-            else (
-                settings.max_browser_renders
-                if settings is not None
-                else get_env_int("CRAWLUTRON_MAX_BROWSER_RENDERS", DEFAULT_MAX_BROWSER_RENDERS, lo=1)
-            )
+            max_browser_renders if max_browser_renders is not None else DEFAULT_MAX_BROWSER_RENDERS
         )
         # An explicit ``cache_dir=`` beats the settings default, so passing it
         # alongside ``settings`` honors the caller's path instead.
@@ -104,18 +97,12 @@ class BrowserDriver:
             cache_dir if cache_dir is not None else (settings.cache_dir if settings is not None else None)
         )
 
-        self._lazy_scroll_steps = (
-            lazy_scroll_steps if settings is None else int(settings.browser_lazy_scroll_steps)
-        )
+        self._lazy_scroll_steps = lazy_scroll_steps if settings is None else int(settings.lazy_scroll_steps)
         self._lazy_scroll_delay_seconds = (
-            lazy_scroll_delay_seconds
-            if settings is None
-            else float(settings.browser_lazy_scroll_delay_seconds)
+            lazy_scroll_delay_seconds if settings is None else float(settings.lazy_scroll_delay_seconds)
         )
         self._harvest_timeout_seconds = (
-            harvest_timeout_seconds
-            if settings is None
-            else float(settings.browser_cookie_harvest_timeout_seconds)
+            harvest_timeout_seconds if settings is None else float(settings.cookie_harvest_timeout_seconds)
         )
         self._browser_cm: BrowserContextManager | None = None
         self._browser: BrowserHandle | None = None

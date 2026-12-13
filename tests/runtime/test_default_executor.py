@@ -16,13 +16,19 @@ def test_default_executor_workers_is_derived_and_capped():
     assert 8 <= workers <= 32
 
 
-def test_default_executor_workers_override(monkeypatch):
+def test_the_executor_override_env_is_gone(monkeypatch):
+    """The pool is engine sizing: the retired override changes nothing.
+
+    Kills the mutant that re-reads CRAWLUTRON_DEFAULT_EXECUTOR_WORKERS: 12
+    would then leak through on any box whose derivation differs from 12.
+    """
+    from crawlutron.runtime import pressure_sizing
+
+    # Two cores derive the floor of 8 -- an independent value from the 12 the
+    # retired env key would inject, so the row bites on any host.
+    monkeypatch.setattr(pressure_sizing, "available_cpus", lambda: 2.0)
     monkeypatch.setenv("CRAWLUTRON_DEFAULT_EXECUTOR_WORKERS", "12")
-    assert default_executor_workers() == 12
-    monkeypatch.setenv("CRAWLUTRON_DEFAULT_EXECUTOR_WORKERS", "junk")
-    assert default_executor_workers() >= 8
-    monkeypatch.setenv("CRAWLUTRON_DEFAULT_EXECUTOR_WORKERS", "0")
-    assert default_executor_workers() >= 8
+    assert default_executor_workers() == 8
 
 
 async def test_lifespan_installs_a_sized_default_executor(caplog):

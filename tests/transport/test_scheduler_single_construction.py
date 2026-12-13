@@ -33,9 +33,6 @@ def test_both_paths_agree_on_scheduler_config():
             "CRAWLUTRON_PER_DOMAIN_CONCURRENCY": "3",
             "CRAWLUTRON_PER_DOMAIN_DELAY_MS": "750",
             "CRAWLUTRON_ADAPTIVE_THROTTLING": "false",
-            "CRAWLUTRON_ADAPTIVE_MIN_DELAY": "0.2",
-            "CRAWLUTRON_ADAPTIVE_MAX_DELAY": "12.0",
-            "CRAWLUTRON_ADAPTIVE_LATENCY_FACTOR": "1.5",
         }
     )
     admission = _admission_scheduler({"limits": {"max_rps": 4.5}}, settings)
@@ -44,12 +41,17 @@ def test_both_paths_agree_on_scheduler_config():
     assert knobs == {knob: getattr(pipeline, knob) for knob in _KNOBS}, knobs
 
 
-def test_settings_default_not_getattr_default():
-    """A knob added to CrawlerSettings must reach both paths; the drift this
-    guards was admission's getattr default diverging from the settings default."""
+def test_adaptive_band_is_the_engine_constant_on_both_paths():
+    """The adaptive band has no settings home: both constructions read the constant.
+
+    Kills the mutant that returns the band to a settings field: the pinned
+    literal would drift from whichever construction still reads it.
+    """
     settings = CrawlerSettings.from_mapping({})
     admission = _admission_scheduler({}, settings)
-    assert admission._adaptive_max_delay == settings.adaptive_max_delay
+    pipeline = DomainScheduler.from_settings(settings, global_limit=8, max_rps=4.5)
+    assert admission._adaptive_max_delay == 10.0
+    assert pipeline._adaptive_max_delay == 10.0
 
 
 def _render_scheduler_of(settings: CrawlerSettings) -> DomainScheduler:
@@ -69,7 +71,6 @@ def test_render_scheduler_builds_through_from_settings():
             "CRAWLUTRON_PER_DOMAIN_CONCURRENCY": "3",
             "CRAWLUTRON_PER_DOMAIN_DELAY_MS": "750",
             "CRAWLUTRON_ADAPTIVE_THROTTLING": "false",
-            "CRAWLUTRON_ADAPTIVE_MAX_DELAY": "12.0",
         }
     )
     scheduler = _render_scheduler_of(settings)

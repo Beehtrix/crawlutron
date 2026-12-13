@@ -14,15 +14,12 @@ from collections.abc import (
     Awaitable,
     Callable,
 )
-from functools import partial
 from typing import TYPE_CHECKING
 
-from crawlutron.config.env import get_env_float, get_env_int
 from crawlutron.config.settings import CrawlerSettings
 from crawlutron.config.settings_cache import get_cached_settings
 from crawlutron.extraction.classify import classify_page
 from crawlutron.models.browser_launch_failed import BrowserLaunchFailed
-from crawlutron.models.crawl_policy_limits import CrawlPolicyLimits
 from crawlutron.models.crawl_result import CrawlResult
 from crawlutron.models.result_factory import terminal_crawl_result
 from crawlutron.models.taxonomy import Classification
@@ -134,23 +131,17 @@ class BrowserRenderer:
         status_for: Callable[[str], ResultStatus] | None = None,
     ) -> None:
         self._sleep = sleep
-        # Policy limit, then settings, then env, then the canonical default;
-        # the bounds come from CrawlPolicyLimits' field metadata.
+        # Policy limit, then settings, then the canonical default.
         if challenge_wait_seconds is not None:
             self._challenge_wait_seconds = challenge_wait_seconds
         elif settings is not None:
             self._challenge_wait_seconds = float(settings.challenge_wait_seconds)
         else:
-            _cw_lo, _cw_hi = CrawlPolicyLimits.challenge_wait_bounds()
-            self._challenge_wait_seconds = get_env_float(
-                "CRAWLUTRON_CHALLENGE_WAIT_SECONDS",
-                DEFAULT_CHALLENGE_WAIT_SECONDS,
-                lo=_cw_lo,
-                hi=_cw_hi,
-            )
+            self._challenge_wait_seconds = DEFAULT_CHALLENGE_WAIT_SECONDS
+        self._settings = settings
         # The default extractor is the document door bound to this render's own
         # settings, so a render honors the held deadline and admission ceiling.
-        self._pdf_text_extractor = pdf_text_extractor or partial(extract_document_text, settings=settings)
+        self._pdf_text_extractor = pdf_text_extractor or extract_document_text
         # The two renderer-owned predicates a test steers (page yield, PDF);
         # overridable collaborators, so a test substitutes behaviour, not internals.
         self._extract = extract or self.extract_with_challenge_wait
@@ -165,11 +156,7 @@ class BrowserRenderer:
         # harvest knobs, storage_state allowlist); a test substitutes the driver.
         driver = driver if driver is not None else BrowserDriver(sleep=sleep, settings=settings)
         # Cap concurrent page renders: N tabs at once, or burst load OOMs the browser.
-        pages = (
-            settings.max_concurrent_pages
-            if settings is not None
-            else get_env_int("CRAWLUTRON_MAX_CONCURRENT_PAGES", DEFAULT_MAX_CONCURRENT_PAGES, lo=1)
-        )
+        pages = settings.max_concurrent_pages if settings is not None else DEFAULT_MAX_CONCURRENT_PAGES
         self._driver = driver
         self._page_semaphore = asyncio.Semaphore(max(1, pages))
 

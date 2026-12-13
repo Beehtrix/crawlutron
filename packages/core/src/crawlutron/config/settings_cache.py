@@ -1,36 +1,52 @@
-"""Process-wide settings cache: one parse of os.environ per process.
+"""The process-wide settings store: one environment parse per process.
 
-The cached door is the production entry point; tests build settings directly
-through ``CrawlerSettings.from_mapping`` so per-test env patches still apply.
+Production composition installs the real store; a test installs its article.
 """
 
 from __future__ import annotations
 
-import os
+from typing import Protocol
 
 from crawlutron.config.settings import CrawlerSettings
 
-_CACHED_SETTINGS: CrawlerSettings | None = None
+
+class SettingsProvider(Protocol):
+    """What ``get_cached_settings`` reads: a store that parses the environment on demand."""
+
+    def get(self) -> CrawlerSettings:
+        """Return settings for this process."""
+        ...
+
+
+class SettingsStore:
+    """The production article: one parse of the environment, memoized for the process."""
+
+    __slots__ = ("_value",)
+
+    def __init__(self) -> None:
+        self._value: CrawlerSettings | None = None
+
+    def get(self) -> CrawlerSettings:
+        """Parse once; every later read returns the same settings object."""
+        if self._value is None:
+            self._value = CrawlerSettings.from_mapping()
+        return self._value
+
+
+_STORE: SettingsProvider
+
+
+def install_settings_store(store: SettingsProvider) -> None:
+    """The seam's composition door: production injects ``SettingsStore`` below, a test
+    its article.  The only writer of ``_STORE``, so the reset stays out of production."""
+    global _STORE
+    _STORE = store
 
 
 def get_cached_settings() -> CrawlerSettings:
-    """Return the cached settings, parsing os.environ once.
-
-    One parse per process; later calls return the same object.
-    """
-    global _CACHED_SETTINGS
-    if _CACHED_SETTINGS is None:
-        _CACHED_SETTINGS = CrawlerSettings.from_mapping()
-    return _CACHED_SETTINGS
+    """Return the settings for this process, as the installed store provides them."""
+    return _STORE.get()
 
 
-def reset_cached_settings() -> None:
-    """Reset the cached settings so the next call re-reads os.environ.
-
-    Test-only seam: production cannot re-parse mid-process. Tests enable it
-    with CRAWLUTRON_TEST_ALLOW_SETTINGS_RESET=1.
-    """
-    if os.environ.get("CRAWLUTRON_TEST_ALLOW_SETTINGS_RESET") != "1":
-        raise RuntimeError("settings cache reset is test-only; set CRAWLUTRON_TEST_ALLOW_SETTINGS_RESET=1")
-    global _CACHED_SETTINGS
-    _CACHED_SETTINGS = None
+# Production composition: the process-wide store is injected here, not assigned inline.
+install_settings_store(SettingsStore())
