@@ -150,6 +150,16 @@ class CrawlJobState:
     # ``frontier_removed`` names the rows the next persist deletes (loads re-derive both).
     frontier_mark: int = 0
     frontier_removed: list[NormalizedUrl] = field(default_factory=list)
+    # A windowed load carries the queue's head, not the queue: a pop is logged.
+    frontier_windowed: bool = False
+    # The frontier table's count at a windowed read: the window is only the head,
+    # so anything bounding on queue depth reads this, not ``len(frontier)``.
+    frontier_total: int = 0
+    # The rows the loaded list leaves behind, captured at the read; a per-pass
+    # recount would hold the depth still while the pass appends.
+    frontier_offset: int = 0
+    # A whole-queue drop (the page cap) is one DELETE, not a row-by-row removal log.
+    frontier_clear: bool = False
     # Insertion-ordered set: the persist delta slices by position; only a
     # stable order makes that sound (see OrderedUrlSet).
     visited: OrderedUrlSet = field(default_factory=OrderedUrlSet)
@@ -179,6 +189,14 @@ class CrawlJobState:
                 return
             value = FrontierQueue(value)
         super().__setattr__(name, value)
+
+    def frontier_extra(self) -> int:
+        """Rows the ``frontier`` list does not carry: non-zero only for a head window.
+
+        A ceiling that bounds discovery on ``len(frontier)`` reads the window and
+        retires the cap; that gate adds this instead. Whole reads report zero.
+        """
+        return 0 if not self.frontier_windowed else max(0, self.frontier_offset)
 
     def discard_logged_frontier(self, entries: Iterable[FrontierEntry], *, mark: int) -> None:
         """The runner's logged discard: removals, mark and the order-free delete as one.

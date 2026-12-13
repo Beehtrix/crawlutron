@@ -184,7 +184,7 @@ async def _run_batch(
     claim = await run_crawl_with_claim(
         container, _crawl_op, batch[0].url.raw, timeout, job_store, job_id, token
     )
-    reloaded = await job_store.areload_state(job_id)
+    reloaded = await job_store.areload_state(job_id, frontier_limit=BATCH_SIZE)
     if reloaded is None or reloaded.claimed_by != token:
         return None
     job = replace(reloaded, results=job.results, visited=job.visited, visited_mark=job.visited_mark)
@@ -218,7 +218,9 @@ async def _run_claimed_loop(
     while True:
         if await renew_claim(job_store, job_id, token) is False:
             return
-        state = await job_store.areload_state(job_id)
+        # A ranker needs the whole queue; the window is the FIFO fast path only.
+        frontier_limit = None if priority is not None else BATCH_SIZE
+        state = await job_store.areload_state(job_id, frontier_limit=frontier_limit)
         if state is None:
             return
         job = replace(state, results=job.results, visited=job.visited, visited_mark=job.visited_mark)
