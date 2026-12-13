@@ -1,6 +1,6 @@
 """The sole admit-or-refuse egress door: loopback CONNECT/HTTP proxy, no MITM.
 
-The shipped topology wires all service egress here; wall-consumer: time.monotonic() bounds relay waits.
+The shipped topology wires all service egress here; wall-consumer: time.monotonic() bounds every tunnel relay.
 """
 
 from __future__ import annotations
@@ -22,6 +22,7 @@ __all__ = [
     "ProxyBindRefused",
     "ProxyServer",
     "ProxyTarget",
+    "TUNNEL_LIFETIME",
     "admit_proxy_target",
     "serve_proxy",
 ]
@@ -35,7 +36,8 @@ _Dial = Callable[[str, int], Awaitable[tuple[_Reader, _Writer]]]
 _REFUSAL_LINE = _REFUSAL_HEADER.lower().encode("ascii") + b":"
 _DRAIN_TIMEOUT = 30.0
 _MAX_HEAD = 65536
-_TUNNEL_LIFETIME = 300.0
+# The public relay bound: the one deadline a regression drives directly.
+TUNNEL_LIFETIME = 300.0
 _HANDLER_JOIN_TIMEOUT = 5.0
 
 
@@ -116,19 +118,19 @@ def _clean_origin_chunk(pending: bytes, data: bytes) -> tuple[bytes, bytes | Non
 
 async def _client_to_origin(reader: _Reader, upstream_writer: _Writer) -> None:
     """Forward request bytes; a client write-EOF half-closes the origin."""
-    deadline = time.monotonic() + _TUNNEL_LIFETIME
+    deadline = time.monotonic() + TUNNEL_LIFETIME
     try:
-        while True:
-            if time.monotonic() >= deadline:
-                return
-            data = await reader.read(65536)
+        while time.monotonic() < deadline:
+            data = await asyncio.wait_for(reader.read(65536), deadline - time.monotonic())
             if not data:
                 break
             upstream_writer.write(data)
-            await upstream_writer.drain()
+            await asyncio.wait_for(upstream_writer.drain(), _DRAIN_TIMEOUT)
+    except TimeoutError:
+        return
     finally:
-        # Client write-EOF means no more request bytes: half-close the origin's
-        # write side. The client-facing writer stays open -- it may still read.
+        # Client write-EOF means no more request bytes: half-close the origin's write side.
+        # The client-facing writer stays open -- it may still read.
         if upstream_writer.can_write_eof():
             upstream_writer.write_eof()
         else:
@@ -140,12 +142,10 @@ async def _origin_to_client(
 ) -> None:
     """Forward origin bytes; a stalled client write releases the origin."""
     pending: bytes | None = b"" if strip_refusal else None
-    deadline = time.monotonic() + _TUNNEL_LIFETIME
+    deadline = time.monotonic() + TUNNEL_LIFETIME
     try:
-        while True:
-            if time.monotonic() >= deadline:
-                return
-            data = await upstream_reader.read(65536)
+        while time.monotonic() < deadline:
+            data = await asyncio.wait_for(upstream_reader.read(65536), deadline - time.monotonic())
             if not data:
                 break
             if pending is not None:
@@ -182,11 +182,10 @@ async def _relay(
     upstream_writer: _Writer,
     *,
     strip_refusal: bool = False,
-    writers: list[_Writer] | None = None,
+    writers: list[_Writer],
 ) -> None:
-    """Copy bytes both ways under a finite lifetime; no tunnel outlives its owner."""
-    if writers is not None:
-        writers.extend((writer, upstream_writer))
+    """Copy bytes both ways under one finite lifetime; an overrun aborts both sockets."""
+    writers.append(upstream_writer)
     try:
         outcomes = await asyncio.wait_for(
             asyncio.gather(
@@ -194,19 +193,17 @@ async def _relay(
                 _origin_to_client(upstream_reader, writer, upstream_writer, strip_refusal=strip_refusal),
                 return_exceptions=True,
             ),
-            _TUNNEL_LIFETIME,
+            TUNNEL_LIFETIME,
         )
     except TimeoutError:
-        # The lifetime is a backstop, not a refusal: abort both sockets so the
-        # owning close never waits on a tunnel that stopped making progress.
-        for owned in (writer, upstream_writer):
+        # The relay ceiling: a half stalled in a write or drain ends here, quietly.
+        for owned in writers:
             if owned.transport is not None:
                 owned.transport.abort()
-        raise
+        return
     for outcome in outcomes:
         if isinstance(outcome, BaseException):
-            # A tunnel half that died is a fault worth a log line, not a silent
-            # gather(return_exceptions=True) result thrown away (#1777).
+            # A dead half is a fault worth a log line, never a discarded result (#1777).
             _LOGGER.warning("egress tunnel half ended with %r", outcome)
 
 
@@ -336,6 +333,8 @@ def _make_handler(policy: HostPolicy, dial: _Dial, owner: list[ProxyServer]):
                 await _tunnel(reader, writer, target, policy, dial, writers)
             else:
                 await _forward(reader, writer, method, target, rest, policy, dial, writers)
+        except (ConnectionResetError, BrokenPipeError, asyncio.IncompleteReadError) as exc:
+            _LOGGER.debug("a vanished egress client is a closed connection, not a fault: %r", exc)
         finally:
             server._untrack(task, writers)
             writer.close()
@@ -379,7 +378,7 @@ class ProxyServer:
     @property
     def tunnel_lifetime_seconds(self) -> float:
         """The finite lifetime every relay is bounded by."""
-        return _TUNNEL_LIFETIME
+        return TUNNEL_LIFETIME
 
     def _track(self, task: asyncio.Task[None], writers: list[_Writer]) -> None:
         """Own one handler and the writers it may have opened."""
