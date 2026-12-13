@@ -10,7 +10,7 @@ import asyncio
 from httpx import ASGITransport, AsyncClient
 
 from crawlutron.config.settings import CrawlerSettings
-from crawlutron.models import watch_state
+from crawlutron.models.watch_state import WatchState
 from crawlutron.models.webhook_target import WebhookTarget
 from crawlutron.service import watch_sweep
 from crawlutron.service.watch_sweep import WatchSweeper
@@ -59,7 +59,7 @@ def register_watch(
     at: float = 0.0,
     target: WebhookTarget | None = DEFAULT_TARGET,
     owner: str = "",
-) -> watch_state.WatchState:
+) -> WatchState:
     """One watch row at the suite's standard interval, through the real store."""
     return watch_store.create(url, webhook_url=target, interval_seconds=WATCH_INTERVAL, now=at, owner=owner)
 
@@ -120,24 +120,24 @@ def keyed_watches_client(store) -> AsyncClient:
 __all__ = [
     "ASGITransport",
     "AsyncClient",
+    "CrawlClassification",
     "CrawlerSettings",
+    "DEFAULT_TARGET",
+    "UNRESTRICTED_HOST_POLICY",
     "WATCH_INTERVAL",
     "WATCH_WEBHOOK",
-    "DEFAULT_TARGET",
+    "WatchSweeper",
+    "WebhookTarget",
     "capture_announcements",
     "default_sweeper",
     "get_settings",
     "get_watch_store",
+    "keyed_watches_client",
     "loopback_url",
     "register_watch",
     "stub_transient_failure",
     "sweeper_under",
     "watch_client",
-    "keyed_watches_client",
     "watch_router",
-    "WebhookTarget",
-    "WatchSweeper",
     "watch_sweep",
-    "CrawlClassification",
-    "UNRESTRICTED_HOST_POLICY",
 ]

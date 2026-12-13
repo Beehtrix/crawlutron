@@ -6,7 +6,7 @@ detector and its arming premise import them from one declared home.
 
 from __future__ import annotations
 
-__all__ = ["OWNER_PUBLIC_SURFACE_RATCHET", "DECLARED_SURFACE_RATCHET"]
+__all__ = ["DECLARED_SURFACE_RATCHET", "OWNER_PUBLIC_SURFACE_RATCHET"]
 
 # Values are (declared public symbols, executable entry points).
 OWNER_PUBLIC_SURFACE_RATCHET = {
@@ -96,11 +96,11 @@ OWNER_PUBLIC_SURFACE_RATCHET = {
     # #314/wave-2: JobAccumulators (one class) moved here whole from job_store_state
     # to hold the 500-line ceiling; the seam owns every accumulator table.
     "packages/core/src/crawlutron/storage/job_store_accumulators.py": (1, 1),
-    # #314/wave-3: DNS + SSRF split out of pinned_transport (500-line ceiling);
-    # the seam owns every resolve-and-pin door plus the reset pair. No test doors:
+    # #314/wave-3: DNS + SSRF split out of pinned_transport (500-line ceiling); the seam owns
+    # every resolve-and-pin door plus the reset pair. #2221 retired the dead stability check.
     "packages/core/src/crawlutron/transport/pinned_dns.py": (
-        10,
-        7,
+        9,
+        6,
     ),  # saturation via the real resolve door (ParkedResolver)
     # #1448: loopback proxy door + lifecycle surface.
     # #1456: typed sidecar_bind admission (IPv4Address) folded into serve_proxy.
