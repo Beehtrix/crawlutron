@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 import scripts.labels as labels_module
-from scripts.labels import GhError, _gh, main
+from scripts.labels import GhError, main, run_gh
 from scripts.labels_manifest import Refusal
 from tests._labels_fixtures import ALIASES, Stub, manifest
 from tests.chokepoint_paths import REPO_ROOT
@@ -242,7 +242,7 @@ def test_the_gh_door_refuses_when_gh_is_absent(monkeypatch: pytest.MonkeyPatch) 
     """Kills a mutant that calls a missing `gh` and reports the OS error as a verdict."""
     monkeypatch.setattr("scripts.labels.shutil.which", lambda name: None)
     with pytest.raises(Refusal, match="gh is not installed"):
-        _gh(["api", "x"])
+        run_gh(["api", "x"])
 
 
 def test_the_gh_door_reports_a_failed_call(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -253,7 +253,7 @@ def test_the_gh_door_reports_a_failed_call(monkeypatch: pytest.MonkeyPatch) -> N
         lambda argv, **kwargs: SimpleNamespace(returncode=1, stdout="", stderr="boom"),
     )
     with pytest.raises(GhError, match="boom"):
-        _gh(["api", "x"])
+        run_gh(["api", "x"])
 
 
 def test_the_gh_door_returns_stdout(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -263,7 +263,7 @@ def test_the_gh_door_returns_stdout(monkeypatch: pytest.MonkeyPatch) -> None:
         "scripts.labels.subprocess.run",
         lambda argv, **kwargs: SimpleNamespace(returncode=0, stdout='{"ok": true}', stderr=""),
     )
-    assert _gh(["api", "x"]) == '{"ok": true}'
+    assert run_gh(["api", "x"]) == '{"ok": true}'
 
 
 def test_the_script_runs_as_the_workflow_invokes_it() -> None:
@@ -299,7 +299,7 @@ def test_the_gh_door_reports_a_timeout_as_a_retryable_failure(monkeypatch: pytes
 
     monkeypatch.setattr("scripts.labels.subprocess.run", hang)
     with pytest.raises(GhError, match="timed out"):
-        _gh(["api", "x"])
+        run_gh(["api", "x"])
 
 
 def test_a_label_entry_that_is_not_named_is_refused() -> None:
