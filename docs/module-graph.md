@@ -268,6 +268,7 @@ graph LR
     models_result_factory --> models_json_value
     models_result_factory --> models_page_metadata
     models_result_factory --> models_taxonomy
+    models_result_factory --> vocabulary_extraction
     models_result_factory --> vocabulary_taxonomy
     models_result_factory --> normalized_url
     models_result_record --> models_crawl_result
@@ -1070,6 +1071,7 @@ graph LR
     transport_browser_render_phases --> transport_render_page
     transport_browser_render_phases --> transport_timeouts
     transport_browser_render_phases --> vocabulary_browser
+    transport_browser_render_phases --> vocabulary_extraction
     transport_browser_render_phases --> normalized_url
     transport_browser_result --> admission_render_options
     transport_browser_result --> models_crawl_diagnostics
@@ -1438,15 +1440,14 @@ graph LR
     crawlutron_extract --> crawlutron_extract_models
     crawlutron_extract --> pagination
     crawlutron_extract --> schema
+    crawlutron_extract --> selection
     crawlutron_extract --> sitemap
     crawlutron_extract --> xpath_select
     _extract --> charset
-    _extract --> html_pass
+    _extract --> formats
     _extract --> limits
     _extract --> crawlutron_extract_models
-    _extract --> office
-    _extract --> pdf_pass
-    _extract --> text_format
+    _extract --> selection
     _extract --> safe_regex
     _html_common --> limits
     charset --> safe_regex
@@ -1454,6 +1455,12 @@ graph LR
     css_match --> html_dom
     css_select --> _select_common
     css_select --> safe_regex
+    formats --> html_pass
+    formats --> limits
+    formats --> crawlutron_extract_models
+    formats --> office
+    formats --> pdf_pass
+    formats --> text_format
     html_diagnostics --> _html_common
     html_diagnostics --> html_forms_frames
     html_diagnostics --> html_links
@@ -1472,6 +1479,7 @@ graph LR
     html_meta --> json_door
     html_meta --> secret_name_opinion
     html_meta --> url_redaction
+    html_pass --> html_dom
     html_pass --> html_forms_frames
     html_pass --> html_links
     html_pass --> html_meta
@@ -1505,6 +1513,15 @@ graph LR
     schema --> crawlutron_extract_models
     schema --> url_carrier
     schema --> url_redaction
+    selection --> css_match
+    selection --> css_select
+    selection --> html_dom
+    selection --> html_pass
+    selection --> html_text
+    selection --> limits
+    selection --> crawlutron_extract_models
+    selection --> xpath_eval
+    selection --> xpath_select
     sitemap --> _html_common
     sitemap --> limits
     sitemap --> text_format

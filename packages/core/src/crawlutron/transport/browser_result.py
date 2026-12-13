@@ -23,6 +23,10 @@ from crawlutron.transport.content_pipeline import (
 )
 from crawlutron.transport.strategy_request import StrategyRequest
 from crawlutron.vocabulary.extraction import EXTRACTION_METHOD_DOM_TEXT
+from crawlutron_extract import Selectors
+
+#: The render's content is markup, so a selector over it parses as an HTML body.
+_RENDER_HTML_TYPE = "text/html; charset=utf-8"
 
 if TYPE_CHECKING:
     from crawlutron.config.settings import CrawlerSettings
@@ -71,7 +75,10 @@ async def _extract_browser_content(
     content: str | None,
     result: CrawlResult,
     policy: CrawlPolicy,
+    *,
+    markup: bool,
 ) -> ExtractedContent:
+    """The render's content, extracted as the caller's selection asks for it."""
     if not content:
         return ExtractedContent(
             text="",
@@ -81,10 +88,11 @@ async def _extract_browser_content(
     return await run_extraction(
         content=content,
         decoded=content,
-        content_type=None,
+        content_type=_RENDER_HTML_TYPE if markup else None,
         final_url=result.final_url,
         default_method=_render_extraction_method(result),
         markdown=policy_wants_markdown(policy),
+        selectors=Selectors(css_selector=policy.css_selector, xpath=policy.xpath),
     )
 
 
@@ -190,7 +198,7 @@ async def browser_strategy_result(
         _browser_job(request.normalized_url, _browser_options(request.policy), request.host_policy),
     )
     content = result.html if result.html else result.text
-    extracted = await _extract_browser_content(content, result, request.policy)
+    extracted = await _extract_browser_content(content, result, request.policy, markup=bool(result.html))
     post_fetch = await _discover_browser_content(result, request.policy, request.host_policy)
     diagnostics = _browser_diagnostics(result, extracted, request.policy, request.host_policy, post_fetch)
     return _build_browser_result(

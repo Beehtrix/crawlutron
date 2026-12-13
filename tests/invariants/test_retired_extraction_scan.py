@@ -14,6 +14,14 @@ from tests.invariants import _doc_source_scans as scans
 _BACKTICK = re.compile(r"`[^`\n]*`")
 _REMOVED_LIBS = ("markitdown", "markdownify")
 _DELETED_METHOD = "trafilatura"
+#: The value as a whole word: ``dom`` and ``(dom``, never ``html_dom`` or ``dom_text``.
+_DOM_WORD = re.compile(r"(?<![A-Za-z0-9_])dom(?![A-Za-z0-9_])")
+#: The sibling a roster names beside it, so prose about ``html_dom`` stays quiet.
+_DOM_SIBLING = re.compile(r"(?<![A-Za-z0-9_])(?:full|document)(?![A-Za-z0-9_])")
+#: Source carries the value as a quoted literal; a ``dom`` parameter is not a revival.
+_DOM_LITERAL = re.compile(r"(['\"])dom\1")
+#: Docs carry the value backticked; ``html_dom`` in prose is a symbol, not a revival.
+_DOM_DOC_VALUE = re.compile(r"`dom`")
 
 
 def _removed_from_lock() -> tuple[str, ...]:
@@ -157,6 +165,119 @@ def test_a_newly_derived_member_is_scanned_for_the_deleted_value(
     monkeypatch.setattr(f"{scans.__name__}.import_roots", lambda: (root,))
     offenders = _deleted_method_offenders()
     assert any(f"{root}/module.py:1: revived deleted extraction value" in hit for hit in offenders), offenders
+
+
+def _names_retired_roster(line: str) -> bool:
+    """Whether a line advertises the retired value beside a surviving sibling."""
+    return _DOM_WORD.search(line) is not None and _DOM_SIBLING.search(line) is not None
+
+
+def _dom_offenders(
+    member_values: list[str],
+    descriptions: dict[str, str],
+    active_docs: dict[str, str] | None = None,
+) -> list[str]:
+    """The retired ``dom`` value, matched exactly so ``html_dom`` stays quiet."""
+    offenders = [
+        f"CrawlExtractionMethod: revived deleted value {value!r}" for value in member_values if value == "dom"
+    ]
+    offenders.extend(
+        f"EXTRACTION_DESCRIPTIONS[{key}]: revived deleted value" for key in descriptions if key == "dom"
+    )
+    files = scans.derived_source_files()
+    offenders.extend(
+        f"{scans.repo_relative(path)}:{number}: revived deleted extraction value 'dom'"
+        for path, text in files.items()
+        for number, raw in enumerate(text.splitlines(), start=1)
+        if _DOM_LITERAL.search(raw) is not None or _names_retired_roster(raw)
+    )
+    docs = (
+        {relative: scans.read_doc(relative) for relative in scans.ACTIVE_DOCS}
+        if active_docs is None
+        else active_docs
+    )
+    offenders.extend(
+        f"{relative}:{number}: revived deleted extraction value 'dom'"
+        for relative, text in docs.items()
+        for number, raw in enumerate(text.splitlines(), start=1)
+        if _DOM_DOC_VALUE.search(raw) is not None or _names_retired_roster(raw)
+    )
+    return offenders
+
+
+def test_the_retired_dom_method_is_absent_from_live_surfaces():
+    failures = _dom_offenders(
+        [method.value for method in CrawlExtractionMethod], dict(EXTRACTION_DESCRIPTIONS)
+    )
+    assert not failures, "; ".join(failures)
+
+
+def test_the_retired_dom_gate_bites_a_restored_member():
+    offenders = _dom_offenders(["full", "dom"], {})
+    assert "CrawlExtractionMethod: revived deleted value 'dom'" in offenders, offenders
+
+
+def test_the_retired_dom_gate_bites_a_documented_value():
+    planted = {"README.md": "- `dom` — passthrough without the document or main-text paths."}
+    offenders = _dom_offenders(["full", "document"], {}, planted)
+    assert any(hit.startswith("README.md:1: revived deleted extraction value") for hit in offenders), (
+        offenders
+    )
+
+
+def test_the_retired_dom_gate_bites_a_described_value():
+    offenders = _dom_offenders(["full", "document"], {"dom": "DOM-text passthrough"})
+    assert any(hit.startswith("EXTRACTION_DESCRIPTIONS[dom]:") for hit in offenders), offenders
+
+
+def test_the_retired_dom_gate_bites_a_source_literal(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
+    root = "packages/core/src/crawlutron"
+    scans.imitate_live_sources(tmp_path, root, 'EXTRACTION_DOM: str = "dom"\n')
+    monkeypatch.setattr(f"{scans.__name__}.REPO_ROOT", tmp_path)
+    monkeypatch.setattr(f"{scans.__name__}.import_roots", lambda: (root,))
+    offenders = _dom_offenders(["full", "document"], {})
+    assert any("revived deleted extraction value 'dom'" in hit for hit in offenders), offenders
+
+
+def test_the_retired_dom_gate_bites_an_advertised_roster(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = "packages/mcp/src/crawlutron_mcp"
+    scans.imitate_live_sources(tmp_path, root, 'HINT = "extraction (full, document, dom)"\n')
+    monkeypatch.setattr(f"{scans.__name__}.REPO_ROOT", tmp_path)
+    monkeypatch.setattr(f"{scans.__name__}.import_roots", lambda: (root,))
+    offenders = _dom_offenders(["full", "document"], {})
+    assert any("revived deleted extraction value 'dom'" in hit for hit in offenders), offenders
+
+
+@pytest.mark.parametrize(
+    "roster",
+    ["document, dom", "full, dom, document", "(full or document, dom)", "dom (full, document)"],
+)
+def test_the_retired_dom_roster_bite_is_order_independent(
+    roster: str, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = "packages/mcp/src/crawlutron_mcp"
+    scans.imitate_live_sources(tmp_path, root, f'HINT = "{roster}"\n')
+    monkeypatch.setattr(f"{scans.__name__}.REPO_ROOT", tmp_path)
+    monkeypatch.setattr(f"{scans.__name__}.import_roots", lambda: (root,))
+    assert _dom_offenders(["full", "document"], {}), f"{roster!r} escaped the roster matcher"
+
+
+def test_the_retired_dom_value_stays_quiet_on_real_symbols(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+):
+    root = "packages/extract/src/crawlutron_extract"
+    scans.imitate_live_sources(
+        tmp_path,
+        root,
+        "from crawlutron_extract.html_dom import build_dom, DOMNode\n"
+        "def _match(dom, selectors):\n    return extract_records(dom, selectors)\n",
+    )
+    monkeypatch.setattr(f"{scans.__name__}.REPO_ROOT", tmp_path)
+    monkeypatch.setattr(f"{scans.__name__}.import_roots", lambda: (root,))
+    offenders = _dom_offenders(["full", "document"], {}, {})
+    assert not offenders, offenders
 
 
 def test_scan_hole_gate_distinguishes_a_skipped_root_from_an_empty_one(

@@ -8,6 +8,7 @@ from __future__ import annotations
 from html import parser as html_parser
 from typing import TypedDict
 
+from crawlutron_extract.html_dom import FORM_VALUE_WITHHELD_FLAG
 from crawlutron_extract.html_forms_frames import FormFrameCollector
 from crawlutron_extract.html_links import LinkCollector
 from crawlutron_extract.html_meta import MetadataCollector
@@ -18,7 +19,7 @@ from crawlutron_extract.limits import ExtractLimits, depth_exceeded
 from safe_url import HostPolicy, NormalizedUrl, admit_or_none
 from safe_url.url_redaction import mask_urls_for_display, redacted_marker
 
-__all__ = ["extract_html"]
+__all__ = ["extract_html", "is_boilerplate"]
 
 _BOILERPLATE_TAGS = frozenset({"nav", "aside", "footer", "script", "style"})
 #: A raw-text element's body is code or CSS, never prose: it is withheld at any depth.
@@ -44,6 +45,11 @@ _VOID_TAGS = frozenset(
         "wbr",
     }
 )
+
+
+def is_boilerplate(tag: str, attrs: dict[str, str]) -> bool:
+    """The one chrome opinion: a node is chrome when its tag or its role says so."""
+    return tag in _BOILERPLATE_TAGS or _role_is_boilerplate(attrs)
 
 
 def _role_is_boilerplate(attrs: dict[str, str]) -> bool:
@@ -125,7 +131,7 @@ class _HTMLExtractor(html_parser.HTMLParser):
 
     def handle_starttag(self, tag, attrs) -> None:
         attr_dict = {k: (v or "") for k, v in attrs}
-        is_boilerplate = tag in _BOILERPLATE_TAGS or _role_is_boilerplate(attr_dict)
+        chrome = is_boilerplate(tag, attr_dict)
         is_main = tag in _MAIN_TAGS or "main" in attr_dict.get("role", "").split()
         secret_text = self._forms_frames.suppresses_text(tag, attr_dict)
         # Void elements never close; pushing one desyncs every later pop (#1940).
@@ -134,7 +140,7 @@ class _HTMLExtractor(html_parser.HTMLParser):
             self._frame_seq += 1
             frame = {
                 "tag": tag,
-                "boilerplate": is_boilerplate,
+                "boilerplate": chrome,
                 "main": is_main,
                 "secret_text": secret_text,
                 "raw_text": tag in _RAW_TEXT_TAGS,
@@ -153,7 +159,7 @@ class _HTMLExtractor(html_parser.HTMLParser):
                 self._secret_text_depth += 1
             if frame["raw_text"]:
                 self._raw_text_depth += 1
-            if is_boilerplate:
+            if chrome:
                 self._boilerplate_depth += 1
             if is_main:
                 self._in_main += 1
@@ -349,7 +355,7 @@ class _HTMLExtractor(html_parser.HTMLParser):
         if fields_capped:
             flags.append("fields_capped")
         if self._forms_frames.value_withheld:
-            flags.append("form_value_withheld")
+            flags.append(FORM_VALUE_WITHHELD_FLAG)
         if frames_capped:
             flags.append("frames_capped")
         if self._secret_text_unclosed:

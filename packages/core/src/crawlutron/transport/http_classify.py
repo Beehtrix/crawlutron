@@ -22,6 +22,7 @@ from crawlutron.transport.decompression import (
 )
 from crawlutron.transport.http_response import ExtractedHttpContent, FetchedResponse, HttpStrategyContext
 from crawlutron.vocabulary.extraction import EXTRACTION_METHOD_HTTP_BODY, EXTRACTION_METHOD_HTTP_HTML
+from crawlutron_extract import Selectors
 
 if TYPE_CHECKING:
     from crawlutron.models.content_metrics import ContentMetrics
@@ -49,13 +50,24 @@ def _html_body(content_type: str | None, body_text: str) -> str | None:
     return body_text if _is_html_body(content_type, body_text) else None
 
 
+def _markup_content_type(content_type: str | None, body_text: str) -> str | None:
+    """The type the extractor must see: a sniffed HTML body never hides its markup.
+
+    A page served without a Content-Type, or with a wrong one, is still HTML, and the
+    job's type decides whether a caller's selection can scope it at all.
+    """
+    if _is_html_body(content_type, body_text) and "html" not in (content_type or "").lower():
+        return "text/html"
+    return content_type
+
+
 def _extraction_job(
     *, content: bytes, body_text: str, ctx: HttpStrategyContext, resp: FetchedResponse
 ) -> ExtractionJob:
     """The job one decoded body becomes, so both hops build the same shape."""
     return ExtractionJob(
         content=content,
-        content_type=resp.content_type,
+        content_type=_markup_content_type(resp.content_type, body_text),
         decoded=body_text,
         final_url=resp.final_url,
         default_method=(
@@ -64,6 +76,7 @@ def _extraction_job(
             else EXTRACTION_METHOD_HTTP_BODY
         ),
         markdown=policy_wants_markdown(ctx.policy),
+        selectors=Selectors(css_selector=ctx.policy.css_selector, xpath=ctx.policy.xpath),
     )
 
 
