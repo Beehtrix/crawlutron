@@ -237,6 +237,92 @@ class TestEnvelopeFromDetail:
         assert host_in_text(str(record["error_detail"]), "example.com")
 
 
+class TestDetailRedactionAndFalsyPayloads:
+    """#1962: a detail key redacts like a value, and a legal falsy payload survives."""
+
+    @staticmethod
+    def _rendered(details, message="refused"):
+        from crawlutron.service.error_rendering import ErrorDoor, render_error
+        from crawlutron.service.errors import DomainError
+
+        return render_error(DomainError(400, "bad_request", message, details), ErrorDoor.REST)
+
+    def test_a_detail_key_carrying_credentials_is_masked_like_a_value(self):
+        # Measured before the fix: a credential in a key passed through while the same value masked.
+        # Killer mutant: `{key: _wire_value(item)}` -- keys pass through untouched.
+        rendered = self._rendered({"https://user:pw@host": 3, "also": "https://user:pw@host/x"})
+        assert rendered.details == {
+            "https://[REDACTED]@host": 3,
+            "also": "https://[REDACTED]@host/x",
+        }
+        assert "pw@" not in json.dumps(rendered.envelope)
+
+    @pytest.mark.parametrize("payload", [[], 0, "", False])
+    def test_a_present_falsy_payload_is_never_rewritten_to_empty(self, payload):
+        # Measured before the fix: each of these became `{}` through `details or {}`.
+        # Killer mutant: `details or {}` in `error_envelope`; `type` pins `False` against `0`.
+        details = error_envelope("bad", "m", payload)["details"]
+        assert type(details) is type(payload), details
+        assert details == payload
+        rendered = self._rendered(payload)
+        assert type(rendered.details) is type(payload), rendered.details
+        assert rendered.details == payload
+
+    def test_three_keys_that_mask_alike_all_survive(self):
+        # A redacted key can collide more than once; each later entry takes the next free ordinal.
+        # Killer mutant: a single fixed suffix (`f"{base}#2"`) instead of the ordinal loop.
+        rendered = self._rendered(
+            {
+                "https://a.test/x?token=one": "first",
+                "https://a.test/x?token=two": "second",
+                "https://a.test/x?token=three": "third",
+            }
+        )
+        assert rendered.details == {
+            "https://a.test/x?token=[REDACTED]": "first",
+            "https://a.test/x?token=[REDACTED]#2": "second",
+            "https://a.test/x?token=[REDACTED]#3": "third",
+        }
+
+    def test_a_secret_free_payload_is_returned_byte_identical(self):
+        # QUIET: redaction must not reshape a payload that carries no URL span.
+        payload = {"status": "RUNNING", "pages": [1, 2], "ok": True}
+        rendered = self._rendered(payload)
+        assert json.dumps(rendered.details, sort_keys=True) == json.dumps(payload, sort_keys=True)
+
+    def test_a_nested_detail_key_is_masked_and_a_nested_collision_survives(self):
+        # ``validation_refusal`` emits details -> list -> dict, so the recursion must mask keys there.
+        # Killer mutant: the list branch stops recursing (`[item for item in value]`).
+        rendered = self._rendered(
+            {"errors": [{"https://a.test/x?token=one": 1, "https://a.test/x?token=two": 2}]}
+        )
+        assert rendered.details == {
+            "errors": [{"https://a.test/x?token=[REDACTED]": 1, "https://a.test/x?token=[REDACTED]#2": 2}]
+        }
+
+    def test_a_caller_key_spelling_the_marker_collapses_and_renumbers(self):
+        # The display door normalizes a key spelling `[REDACTED]#2` back to the base, so the
+        # caller cannot smuggle the `#2` slot; `if` for `while` then overwrites instead.
+        rendered = self._rendered(
+            {
+                "https://a.test/x?token=[REDACTED]#2": "caller",
+                "https://a.test/x?token=one": "first",
+                "https://a.test/x?token=two": "second",
+            }
+        )
+        assert rendered.details == {
+            "https://a.test/x?token=[REDACTED]": "caller",
+            "https://a.test/x?token=[REDACTED]#2": "first",
+            "https://a.test/x?token=[REDACTED]#3": "second",
+        }
+
+    def test_a_caller_message_keeps_its_controls_and_masks_only_the_url(self):
+        # #1995: the wire is caller-visible, so the display door owns it, not the log door.
+        # Killer mutant: `redact_urls_in_text` inside `_wire_value`.
+        rendered = self._rendered(None, "line one\nline two https://user:pw@host/x")
+        assert rendered.message == "line one\nline two https://[REDACTED]@host/x"
+
+
 class TestCrossDoorErrorParity:
     """One typed refusal renders the same triplet to every door."""
 
