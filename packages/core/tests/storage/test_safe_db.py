@@ -8,6 +8,7 @@ import time
 
 import pytest
 
+from crawlutron.storage import safe_db
 from crawlutron.storage.coordination_throttle_store import CoordinationThrottleStore
 from crawlutron.storage.safe_db import (
     ReadRejected,
@@ -99,6 +100,7 @@ def test_in_txn_requires_active_transaction() -> None:
         with pytest.raises(WriteRejected, match="outside"):
             with in_txn(conn):
                 pass
+        assert safe_db._held_state(conn) is None, "a refusal inside no transaction registered state"
     finally:
         conn.close()
 
@@ -226,6 +228,25 @@ def test_txn_read_commits_a_read(tmp_path) -> None:
         with txn_read(conn):
             row = conn.execute("SELECT v FROM t WHERE k = 5").fetchone()
         assert row is not None and row[0] == 6
+    finally:
+        conn.close()
+
+
+def test_a_completed_read_leaves_no_transaction_row(tmp_path) -> None:
+    """A read holds no transaction row, so the hot path never pins its connection.
+
+    Kills ``txn_read`` registering via ``_state_for``: the row pins the read
+    connection for the process life and makes the state probe report a phantom.
+    """
+    conn = _connect(tmp_path / "read_row.db")
+    try:
+        assert safe_db._held_state(conn) is None, "a fresh connection holds state"
+        with txn_read(conn):
+            assert conn.execute("SELECT COUNT(*) FROM t").fetchone() == (0,)
+        assert safe_db._held_state(conn) is None, "a completed read kept its row"
+        with txn_read(conn):
+            conn.execute("SELECT COUNT(*) FROM t").fetchone()
+        assert safe_db._held_state(conn) is None, "a second read kept its row"
     finally:
         conn.close()
 
