@@ -266,6 +266,23 @@ def test_dev_tools_are_an_extra_never_a_default_group() -> None:
     )
 
 
+def test_the_browser_bundle_is_owned_by_the_runtime_user() -> None:
+    """Kills the no-chown mutant: a root-owned cache tree breaks the first render.
+
+    Docker creates the COPY's missing parents as root even under the non-root
+    USER; the ownership must ride the COPY flag, not a recursive chown.
+    """
+    stage = _stage("runtime-base")
+    copies = [line for line in stage.splitlines() if "/camoufox-bundle" in line]
+    assert len(copies) == 1, f"expected one bundle COPY in runtime-base, got {copies!r}"
+    assert "--chown=appuser:appuser" in copies[0], (
+        f"the bundle COPY must hand the cache tree to the runtime user: {copies[0]!r}"
+    )
+    assert not [
+        line for line in stage.splitlines() if "chown -R" in line and ("camoufox" in line or ".cache" in line)
+    ], "a recursive chown of the bundle re-copies 1.3 GB into a second layer"
+
+
 def _cmd_of(stage: str) -> str:
     """The stage's final CMD line, found by its directive."""
     lines = [line for line in stage.splitlines() if line.startswith("CMD ")]
@@ -333,21 +350,6 @@ def test_image_builds_supply_no_secret() -> None:
             f"packaging.yml must build the app-owned Dockerfile, got {with_.get('file')!r}"
         )
         assert with_.get("context") == ".", "packaging.yml must keep the repository-root build context"
-
-
-def test_the_packaging_build_keeps_the_image_in_the_build_cache() -> None:
-    """Kills the load-the-image mutant: nothing reads a local copy of the image."""
-    builds = image_build_steps("packaging.yml")
-    assert builds, "packaging.yml has no image build step"
-    for step in builds:
-        with_ = step.get("with")
-        assert isinstance(with_, dict)
-        assert with_.get("load") is not True, "packaging.yml loads an image nothing consumes"
-        assert with_.get("push") is False, "packaging.yml builds only; it must not push"
-        assert with_.get("cache-from") == "type=gha", "the build must restore BuildKit layers"
-        assert with_.get("cache-to") == "${{ steps.cache.outputs.to }}", (
-            "the build must write only the cache export the selection step chose"
-        )
 
 
 @pytest.mark.parametrize(

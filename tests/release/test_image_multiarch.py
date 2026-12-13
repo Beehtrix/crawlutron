@@ -9,6 +9,8 @@ from types import ModuleType
 
 import pytest
 
+from scripts.browser_render_smoke import MARKER as _RENDER_MARKER
+from scripts.release import image_smoke
 from tests.release._script_loader import load_script
 
 PLATFORMS = ("linux/amd64", "linux/arm64")
@@ -18,9 +20,15 @@ _VERSION = "0.5.2"
 class _Docker:
     """A docker CLI double: records commands, answers index reads, fails named verbs."""
 
-    def __init__(self, served: tuple[str, ...] = PLATFORMS, fail: tuple[str, ...] = ()) -> None:
+    def __init__(
+        self,
+        served: tuple[str, ...] = PLATFORMS,
+        fail: tuple[str, ...] = (),
+        silent_render: bool = False,
+    ) -> None:
         self.served = served
         self.fail = fail
+        self.silent_render = silent_render
         self.version = _VERSION
         self.commands: list[list[str]] = []
 
@@ -36,10 +44,15 @@ class _Docker:
         self.commands.append(list(command))
         if command[:3] == ["docker", "buildx", "imagetools"]:
             return self._index(command)
-        if command[1] == "exec":
-            return subprocess.CompletedProcess(command, 0, self.version, "")
         if command[1] in self.fail:
             return subprocess.CompletedProcess(command, 1, "", f"{command[1]} refused by registry")
+        if command[1] == "exec":
+            # Two probes run through exec: the baked-version read and the render.
+            # Each answers with the marker only its own working path can produce.
+            if image_smoke._RENDER_PROBE_PATH in command:
+                stdout = "" if self.silent_render else _RENDER_MARKER
+                return subprocess.CompletedProcess(command, 0, stdout, "")
+            return subprocess.CompletedProcess(command, 0, self.version, "")
         return subprocess.CompletedProcess(command, 0, "", "")
 
     def _index(self, command: list[str]) -> subprocess.CompletedProcess[str]:
@@ -71,6 +84,9 @@ def _arrange(
     monkeypatch.setattr(image, "_validate_env", lambda: (_VERSION, "owner"))
     monkeypatch.setattr(image, "_docker_login", lambda *args, **kwargs: None)
     monkeypatch.setattr(image, "_run", docker)
+    # image.py imports the smoke functions from the real module, so the double
+    # must answer on that module's ``_run`` too or the smoke would run for real.
+    monkeypatch.setattr(image_smoke, "_run", docker)
 
     def _export(digest: str, sbom: Path) -> None:
         recorded.append(f"{digest} {sbom.name}")
@@ -107,6 +123,40 @@ def test_every_declared_platform_is_built_and_smoked_against_the_host(
     assert len(curls) == len(image.PLATFORMS)
 
 
+def test_the_smoke_stages_and_renders_in_every_built_platform(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Kills the dropped-render mutant: each platform stages the probe and execs it."""
+    docker = _Docker()
+    image, _ = _arrange(monkeypatch, tmp_path, docker)
+
+    assert image.main() == 0
+
+    # Pinned to the two published platforms: a band read from image.PLATFORMS
+    # would move with the mutant that removes a platform.
+    assert len(docker.matching("docker", "cp", "browser_render_smoke.py")) == 2
+    staged = docker.matching("docker", "cp", "browser_render_smoke.py")
+    assert all(command[-1].endswith(":" + image_smoke._RENDER_PROBE_PATH) for command in staged)
+    rendered = docker.matching("exec", "browser_render_smoke.py")
+    assert len(rendered) == 2
+    assert all(command[-1] == image_smoke._RENDER_PROBE_PATH for command in rendered)
+
+
+def test_a_probe_that_exits_zero_without_the_marker_fails_the_smoke(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Kills the exit-code-only mutant: rc 0 with no marker never passes as a render."""
+    docker = _Docker(silent_render=True)
+    image, _ = _arrange(monkeypatch, tmp_path, docker)
+
+    with pytest.raises(SystemExit) as refusal:
+        image.main()
+
+    assert refusal.value.code == 3
+    assert "did not render a page" in capsys.readouterr().err
+    assert docker.matching("push") == []
+
+
 def test_nothing_is_pushed_when_a_platform_smoke_fails(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -121,6 +171,21 @@ def test_nothing_is_pushed_when_a_platform_smoke_fails(
     assert "Docker run failed" in capsys.readouterr().err
     assert docker.matching("push") == []
     assert docker.matching("manifest", "create") == []
+    assert recorded == []
+
+
+def test_nothing_is_pushed_when_the_render_exec_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Kills the exec-failure-ignored double: a refused browser launch stops the release."""
+    docker = _Docker(fail=("exec",))
+    image, recorded = _arrange(monkeypatch, tmp_path, docker)
+
+    with pytest.raises(SystemExit) as refusal:
+        image.main()
+
+    assert refusal.value.code != 0
+    assert docker.matching("push") == []
     assert recorded == []
 
 

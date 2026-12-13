@@ -27,17 +27,16 @@ def _setup_paths() -> pathlib.Path:
 
 _setup_paths()
 
-from scripts.release._common import _require_env, _run
+from scripts.release._common import IMAGE_NAME as _IMAGE_NAME
+from scripts.release._common import _require_env, _run, registry_login, registry_targets
 from scripts.release.image_manifest import (
     Document,
     _manifest_platforms,
     _manifest_sources,
     _platform_gap,
 )
+from scripts.release.image_smoke import _smoke_image, _smoke_name
 from tests._support._image_types import _HasCookies
-
-#: The image name every registry publishes under.
-_IMAGE_NAME = "crawlutron"
 
 #: Every platform the release publishes; the index must list exactly these.
 PLATFORMS = ("linux/amd64", "linux/arm64")
@@ -100,20 +99,8 @@ def _validate_env() -> tuple[str, str]:
 
 
 def _docker_login(repository_owner: str) -> None:
-    """Log in to every configured registry; each token arrives on stdin, never argv."""
-    if os.environ.get("GITHUB_EVENT_NAME") == "pull_request":
-        print("pull_request event: no registry login, so no fork path can push")
-        return
-    for host, _namespace, username_env, token_env in _registries(repository_owner):
-        username = _require_env(username_env)
-        login_result = _run(
-            ["docker", "login", host, "--password-stdin", "-u", username],
-            capture=True,
-            input=_require_env(token_env),
-        )
-        if login_result.returncode != 0:
-            print(f"Docker login failed for {host}: {login_result.stderr}", file=sys.stderr)
-            sys.exit(3)
+    """Log in to every configured registry through the one shared door."""
+    registry_login(repository_owner, registries=_registries, run=_run, read_env=_require_env)
 
 
 def _build_image(image: str, platform: str) -> None:
@@ -145,136 +132,6 @@ def _local_image(native_version: str, platform: str) -> str:
     """A local-only tag for one platform; it never becomes a release reference."""
     arch = platform.rsplit("/", 1)[-1]
     return f"{_IMAGE_NAME}-platform:{native_version.lower()}-{arch}"
-
-
-def _smoke_name(platform: str) -> str:
-    """The container name used while smoking one platform."""
-    return f"{_IMAGE_NAME}-smoke-{platform.rsplit('/', 1)[-1]}"
-
-
-def _run_container(name: str, image: str) -> None:
-    _run(["docker", "rm", "-f", name], capture=True)
-    docker_run = _run(
-        [
-            "docker",
-            "run",
-            "-d",
-            "--name",
-            name,
-            "-e",
-            "CRAWLUTRON_HOST=0.0.0.0",
-            "-e",
-            "CRAWLUTRON_EGRESS_PROXY_URL=",
-            "-p",
-            "8765:8765",
-            image,
-        ],
-        capture=True,
-    )
-    if docker_run.returncode != 0:
-        print(f"Docker run failed: {docker_run.stderr}", file=sys.stderr)
-        sys.exit(3)
-
-
-def _wait_for_health(name: str) -> None:
-    health_passed = False
-    for _ in range(60):
-        result = _run(
-            ["curl", "--noproxy", "*", "-fsS", "http://127.0.0.1:8765/health"],
-            capture=True,
-        )
-        if result.returncode == 0:
-            health_passed = True
-            break
-        _run(["sleep", "1"], capture=True)
-
-    if not health_passed:
-        inspect = _run(
-            ["docker", "inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}", name],
-            capture=True,
-        )
-        logs = _run(["docker", "logs", name], capture=True)
-        print("Smoke failed: health check timed out", file=sys.stderr)
-        print(f"inspect: {inspect.stdout}", file=sys.stderr)
-        print(f"logs: {logs.stdout}", file=sys.stderr)
-        sys.exit(3)
-
-
-def _check_ready() -> None:
-    ready_result = _run(
-        ["curl", "--noproxy", "*", "-fsS", "http://127.0.0.1:8765/ready"],
-        capture=True,
-    )
-    if ready_result.returncode != 0:
-        print("Smoke failed: /ready not accessible", file=sys.stderr)
-        sys.exit(3)
-
-
-def _exec_python_probe(name: str, probe: str) -> tuple[int, str, str]:
-    """Run a Python probe inside the container and return (exit_code, stdout, stderr)."""
-    result = _run(
-        [
-            "docker",
-            "exec",
-            name,
-            "/app/.venv/bin/python",
-            "-c",
-            probe,
-        ],
-        capture=True,
-    )
-    return result.returncode, result.stdout, result.stderr
-
-
-def _check_baked_version(name: str, native_version: str) -> None:
-    code, out, err = _exec_python_probe(
-        name,
-        "from importlib.metadata import version; print(version('crawlutron'))",
-    )
-    if code != 0:
-        print(f"Smoke failed: could not bake version: {err}", file=sys.stderr)
-        sys.exit(3)
-
-    baked_version = out.strip()
-    if baked_version != native_version:
-        msg = f"Smoke failed: version mismatch: baked={baked_version}, expected={native_version}"
-        print(msg, file=sys.stderr)
-        sys.exit(3)
-
-
-def _check_baked_proxy(name: str) -> None:
-    """Verify the in-process loopback proxy starts and accepts a TCP connection."""
-    probe = (
-        "from crawlutron.config.settings_cache import get_cached_settings;"
-        "from crawlutron.transport.egress_proxy_runtime import egress_proxy_url;"
-        "from safe_url import HostPolicy;"
-        "import socket;"
-        "settings = get_cached_settings();"
-        "assert settings.egress_proxy_url == '', "
-        "f'Expected empty egress_proxy_url, got {settings.egress_proxy_url}';"
-        "policy = HostPolicy.from_settings(settings);"
-        "url = egress_proxy_url(policy=policy, settings=settings);"
-        "assert url.startswith('http://127.0.0.1:'), "
-        "f'Proxy URL not loopback: {url}';"
-        "port = int(url.split(':')[-1]);"
-        "s = socket.create_connection(('127.0.0.1', port), timeout=2);"
-        "s.close();"
-        "print(url)"
-    )
-    code, out, err = _exec_python_probe(name, probe)
-    if code != 0:
-        print(f"Smoke failed: baked proxy check failed: {err}", file=sys.stderr)
-        if out:
-            print(f"stdout: {out}", file=sys.stderr)
-        sys.exit(3)
-
-
-def _smoke_image(name: str, image: str, native_version: str) -> None:
-    _run_container(name, image)
-    _wait_for_health(name)
-    _check_ready()
-    _check_baked_version(name, native_version)
-    _check_baked_proxy(name)
 
 
 def _generate_sbom(image: str, path: pathlib.Path) -> None:
@@ -403,14 +260,8 @@ def _is_stable_semver(native_version: str) -> bool:
 
 #: Every registry the release publishes to, as (host, namespace, username env, token env).
 def _registries(repository_owner: str) -> tuple[tuple[str, str, str, str], ...]:
-    """Every configured registry as (host, namespace, username env, token env).
-
-    A target without a namespace is not a target; the entrypoint requires both.
-    """
-    entries = [("ghcr.io", repository_owner, "GITHUB_ACTOR", "GITHUB_TOKEN")]
-    if hub_namespace := os.environ.get("DOCKERHUB_USERNAME", ""):
-        entries.append(("docker.io", hub_namespace, "DOCKERHUB_USERNAME", "DOCKERHUB_TOKEN"))
-    return tuple(entries)
+    """Every configured registry, read from the one shared roster."""
+    return registry_targets(repository_owner)
 
 
 def _image_tags(native_version: str, repository_owner: str) -> tuple[str, ...]:
@@ -434,6 +285,9 @@ def _image_tag(native_version: str, repository_owner: str) -> str:
 
 
 def main() -> int:
+    if "--login-only" in sys.argv[1:]:
+        _docker_login(_require_env("GITHUB_REPOSITORY_OWNER"))
+        return 0
     native_version, repository_owner = _validate_env()
     images = _image_tags(native_version, repository_owner)
     local = {platform: _local_image(native_version, platform) for platform in PLATFORMS}

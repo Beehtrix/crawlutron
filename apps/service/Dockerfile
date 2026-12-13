@@ -5,7 +5,8 @@
 # below COPY the workspace members -- so every caller passes the file explicitly
 # (`docker compose build`, or `docker build -f apps/service/Dockerfile .`).
 # `.dockerignore` allowlists the context sources the stages below COPY, which
-# holds the build context to ~2.6 MB instead of the whole working tree.
+# holds the build context to ~3.8 MB across ~650 files instead of the whole
+# working tree.
 #
 # The base image is pinned by tag AND digest (CRAWLUTRON_BASE_IMAGE below) so a
 # rebuilt image is byte-for-byte reproducible and a fast-moving upstream tag can
@@ -98,6 +99,14 @@ RUN --mount=type=cache,target=/root/.cache/camoufox-mount,sharing=locked \
     test -d /root/.cache/camoufox-mount/camoufox && mkdir -p /camoufox-bundle && \
     cp -a /root/.cache/camoufox-mount/camoufox/. /camoufox-bundle/
 
+# The identity pin: only the font groups a linux identity reads. M/MW/W serve a
+# macOS/Windows fingerprint browser_kwargs never requests, and deleting this RUN
+# restores them. The per-OS fontconfigs stay: camoufox rejects an incomplete tree.
+RUN rm -rf /camoufox-bundle/browsers/official/*/fonts/M \
+           /camoufox-bundle/browsers/official/*/fonts/MW \
+           /camoufox-bundle/browsers/official/*/fonts/W && \
+    du -sh /camoufox-bundle
+
 # ==========================================
 # 3. Shared runtime content (base for both images)
 # ==========================================
@@ -136,7 +145,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 
 # Install runtime system dependencies: the browser shared libraries Camoufox
-# needs, curl for the healthcheck, and fonts-noto-core for non-Latin sites.
+# needs, curl for the healthcheck, and the system fonts a non-Latin page renders
+# with. An amd64 run measured these families resolving with the packages absent
+# -- a substituted face reads like a real one -- so "unreadable" stays unproven.
 RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
     --mount=type=cache,target=/var/lib/apt,sharing=locked \
     apt-get update && apt-get install -y --no-install-recommends \
@@ -173,7 +184,14 @@ COPY --from=builder --chown=appuser:appuser /app/.venv /app/.venv
 # (the source image had not been tagged yet). The isolated stage depends only
 # on the camoufox package line, so editing other requirements cannot
 # invalidate the browser download cache.
-COPY --from=camoufox-binary /camoufox-bundle /home/appuser/.cache/camoufox
+#
+# ``--chown`` is load-bearing: Docker creates the COPY's missing parent
+# directories (``/home/appuser/.cache``) as root even under the non-root USER
+# above, and camoufox writes ``<cache>/camoufox/fontconfig`` on every launch, so
+# a root-owned cache tree fails the first render with EACCES. It rides the COPY
+# flag rather than a recursive chown afterwards, which would re-copy 1.3 GB of
+# extents into a second layer and leave the parents untouched.
+COPY --from=camoufox-binary --chown=appuser:appuser /camoufox-bundle /home/appuser/.cache/camoufox
 
 # Bake the pinned, SHA256-checked fpgen model into the venv so first launch is
 # offline. The installer uses a direct URL, never GitHub's rate-limited REST API.

@@ -116,7 +116,7 @@ class TestImage:
         """
         from tests.release._script_loader import load_script
 
-        image = load_script("image")
+        image = load_script("image_smoke")
 
         # Extract the probe by importing the module and getting the function's source
         import inspect
@@ -151,6 +151,19 @@ class TestImage:
 
 class TestDockerLoginTokenStdin:
     """docker login takes the GitHub token on stdin only — never on argv."""
+
+    def test_login_only_authenticates_and_stops(
+        self, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        """Kills the validate-then-login mutant: a login step has no version to check."""
+        image, run = self._login_module(monkeypatch, "gh-token", "the-actor")
+        monkeypatch.delenv("NATIVE_VERSION", raising=False)
+        monkeypatch.setattr(image.sys, "argv", ["image", "--login-only"])
+
+        assert image.main() == 0
+        assert run.commands, "a login step must spawn at least one login"
+        assert all(argv[0] == "docker" and argv[1] == "login" for argv in run.commands)
+        assert capsys.readouterr().out == ""
 
     def _login_module(
         self,
@@ -284,7 +297,7 @@ class TestDockerLoginTokenStdin:
         assert shipped("owner")[0][0] == "ghcr.io"
 
     def test_only_one_docker_login_spawn_site(self) -> None:
-        """scripts/release/ spawns docker login in exactly one place: image.py."""
+        """scripts/release/ spawns docker login in exactly one place: the shared door."""
         release_dir = REPO_ROOT / "scripts" / "release"
         files = discovered_files(release_dir, "*.py", include_content=True)
         login_files: list[Path] = [
@@ -293,13 +306,13 @@ class TestDockerLoginTokenStdin:
         assert len(login_files) == 1, (
             f"expected exactly one file spawning docker login, found: {[f.name for f in login_files]}"
         )
-        assert login_files[0].name == "image.py"
+        assert login_files[0].name == "_common.py"
         text = files[login_files[0]]
         assert "--password-stdin" in text
         # The docker login call itself never carries -p paired with a token:
-        # scope the check to the _docker_login function body.
-        start = text.index("def _docker_login(")
-        end = text.index("def _build_image", start)
+        # scope the check to the registry_login function body.
+        start = text.index("def registry_login(")
+        end = text.index("\n\n\ndef ", start)
         body = text[start:end]
         assert '"-p"' not in body and "'-p'" not in body
 

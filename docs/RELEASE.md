@@ -71,7 +71,7 @@ tag at the same commit can never publish the root, and vice versa.
 | `publish` | one package (sdist + wheel) to **PyPI** | asserts the built wheel's `Version` equals the tag, then `twine check --strict`; `skip-existing` resumes a partial upload |
 | `validate-all` | nothing | validates the **full** released set before any upload; always runs when `selected` is non-empty |
 | `install-graph` | nothing | installs the just-published `name==version` from the index and runs `pip check` |
-| `image` | the `runtime` image to **GHCR** | only when the event-selected component is the root (`crawlutron`); runs the image before pushing, asserting the baked root distribution via `version('crawlutron')` equals the tag |
+| `image` | the `runtime` image to **GHCR** | only when the event-selected component is the root (`crawlutron`); runs the image before pushing, asserting the baked root distribution via `version('crawlutron')` equals the tag, and renders one page in the bundled browser |
 | `sbom` | a CycloneDX SBOM attached to the selected package's release | built from the frozen lock |
 | `release-artifacts` | attaches the selected package's distributions and checksums | one matrix job over the selected component |
 
@@ -93,7 +93,8 @@ nothing. It builds every member, inspects every artifact with `twine check
 --strict`, installs each wheel into its own clean 3.12 environment, and imports
 its top level (the import name comes from the wheel's own `__init__.py`
 contents, not installed metadata, so `crawlutron-safe-url` imports as
-`safe_url`). It also builds the container image without pushing. A packaging break therefore reds before merge, not at release.
+`safe_url`). It also builds the container image without pushing, loads it, and
+renders one page inside it, which is the amd64 proof a pull request can run. A packaging break therefore reds before merge, not at release.
 
 The same probe is runnable locally: `uv build --all-packages --out-dir dist` then
 `.venv/bin/python scripts/check_packaging.py`.
@@ -179,11 +180,33 @@ refusal naming the law that fired:
 lives in git history. Release
 notes come from release-please's changelogs, built from commit subjects.
 
+## Signing
+
+Every published artifact carries a signature a verifier can check, and each is
+produced in the run that publishes it:
+
+| Artifact | Signature | Where it is produced |
+| --- | --- | --- |
+| wheel + sdist | PEP 740 attestations | `publish` (PyPI's own upload path) |
+| wheel, sdist, checksums | `actions/attest` bundle, attached as `<tag>.intoto.jsonl` | `release-artifacts` |
+| image | SBOM attestation pushed to the registry | `image` |
+| image | keyless Cosign signature on the index and each platform digest | `image` |
+
+`release-backfill.yml` is the repair path for a release that shipped before this
+existed: it logs in to the registry with the one shared login door, downloads
+the assets the release already carries, attests exactly that with this
+repository's publication predicate
+(`.github/attestation/release-publication-v1.schema.json`, which states that
+nothing was rebuilt), and keyless-signs the image digests the registry holds.
+The signer reads the docker config that step writes and never asks for a token
+itself, so a runner already logged in needs nothing passed to it.
+
 ## Deferred
 
 Deploy, fleet concerns, and the Homebrew / npx channels are out of scope per the
 #561 owner ruling.
 
-Image signing (Cosign + SLSA provenance) is deferred: when release automation
-reaches that maturity, add Cosign signing to the `image` job and SLSA provenance
-to both publish jobs.
+SLSA provenance beside the PEP 740 attestations is deferred: the bundles above
+carry this repository's publication predicate, which states what was published,
+not how it was built. A release that shipped before the signing path existed is
+repaired by dispatching `release-backfill.yml` with its tag.
