@@ -14,9 +14,11 @@ from tests._image_contract import (
     DOCKERFILE_PATH,
     SERVICE_ROOT,
     dockerfile_stages,
+    dockerignore,
     image_build_steps,
     read_tracked,
     run_workflow_step,
+    stage_by_alias,
     workflow_document,
 )
 from tests._walk_primitives import workspace_package_dirs
@@ -77,10 +79,12 @@ def test_the_release_builder_and_the_suite_select_the_same_image() -> None:
 
 def _stage(alias: str) -> str:
     """One stage's text, found by the alias it declares."""
-    for stage in dockerfile_stages():
-        if stage.splitlines() and stage.splitlines()[0].rstrip().endswith(f"AS {alias}"):
-            return stage
-    raise AssertionError(f"the Dockerfile declares no {alias} stage")
+    return stage_by_alias(alias)
+
+
+def _dockerignore() -> str:
+    """The build context's allowlist, which lives at the context root."""
+    return dockerignore()
 
 
 def _syncing_stages(stages: list[str]) -> list[str]:
@@ -185,36 +189,6 @@ def test_the_runtime_stage_takes_its_source_from_the_venv() -> None:
     )
 
 
-def _dockerignore() -> str:
-    """The build context's allowlist, which lives at the context root."""
-    return read_tracked(SERVICE_ROOT / ".dockerignore")
-
-
-def test_dockerfile_fetches_the_browser_without_a_seed_mount() -> None:
-    """A bare checkout builds: the pinned installer ships in the context, no seed mount."""
-    text = read_tracked(DOCKERFILE_PATH)
-    assert "python -m camoufox_offline_fetch" in text, "the pinned installer must run at build time"
-    assert "COPY scripts/camoufox_offline_fetch.py" in text
-    assert "from=seed" not in text, "no seed bind mount: the image must build from a bare checkout"
-
-
-def test_the_browser_stage_depends_only_on_the_camoufox_pin() -> None:
-    """Kills the lockfile-copying mutant: any dependency edit rebuilds 1.3 GiB."""
-    stage = _stage("camoufox-binary")
-    copies = [line for line in stage.splitlines() if line.startswith("COPY ")]
-    assert not any("uv.lock" in line for line in copies), (
-        f"the browser stage copies the lock, so every dependency edit re-downloads it: {copies!r}"
-    )
-    assert not any(line.strip().endswith("pyproject.toml uv.lock ./") for line in copies), copies
-    assert any("packages/core/pyproject.toml" in line for line in copies), (
-        f"the browser stage must read the manifest that pins camoufox: {copies!r}"
-    )
-    assert "uv export" not in stage, "the browser stage must not resolve the whole lock graph"
-    assert "camoufox" in stage
-    ignore = _dockerignore()
-    assert "!packages/**" in ignore, "the pinned manifest must be admitted into the build context"
-
-
 def test_every_stage_that_syncs_the_workspace_first_copies_the_members() -> None:
     """`uv sync --locked` resolves every declared member, so each must reach each stage."""
     text = read_tracked(DOCKERFILE_PATH)
@@ -264,23 +238,6 @@ def test_dev_tools_are_an_extra_never_a_default_group() -> None:
     assert any(str(entry).startswith("pytest-split") for entry in dev), (
         "pytest-split belongs in the dev extra"
     )
-
-
-def test_the_browser_bundle_is_owned_by_the_runtime_user() -> None:
-    """Kills the no-chown mutant: a root-owned cache tree breaks the first render.
-
-    Docker creates the COPY's missing parents as root even under the non-root
-    USER; the ownership must ride the COPY flag, not a recursive chown.
-    """
-    stage = _stage("runtime-base")
-    copies = [line for line in stage.splitlines() if "/camoufox-bundle" in line]
-    assert len(copies) == 1, f"expected one bundle COPY in runtime-base, got {copies!r}"
-    assert "--chown=appuser:appuser" in copies[0], (
-        f"the bundle COPY must hand the cache tree to the runtime user: {copies[0]!r}"
-    )
-    assert not [
-        line for line in stage.splitlines() if "chown -R" in line and ("camoufox" in line or ".cache" in line)
-    ], "a recursive chown of the bundle re-copies 1.3 GB into a second layer"
 
 
 def _cmd_of(stage: str) -> str:

@@ -70,6 +70,9 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 WORKDIR /app
 
 COPY --from=ghcr.io/astral-sh/uv:0.13.6 /uv /uvx /bin/
+# BuildKit names the platform this stage builds FOR; a fetch running under
+# emulation would otherwise install the builder's own architecture.
+ARG TARGETARCH
 # The lock and every other manifest stay out of this stage: `uv.lock` changes
 # on ANY dependency edit, which is exactly what made this download rebuild.
 COPY packages/core/pyproject.toml /tmp/camoufox-pin.toml
@@ -94,17 +97,32 @@ RUN uv pip install --no-cache-dir --python /usr/local/bin/python \
 # the mount only persists the finished install across rebuilds. The mount is the
 # only offline short-circuit: no build context is read, so bare `docker build .`
 # takes the same path with no extra flags.
+# The target build is derived once and then PROVEN in the bundle: the mount is
+# shared by both platforms, and camoufox's fetch short-circuits on any install it
+# finds, so a layer produced for the other platform has already shipped an x86_64
+# browser inside an arm64 image. `test -d` on the derived name fails that build.
 RUN --mount=type=cache,target=/root/.cache/camoufox-mount,sharing=locked \
+    CRAWLUTRON_BROWSER_ARCH=$TARGETARCH \
     PYTHONPATH=/camoufox-deps:/app/scripts XDG_CACHE_HOME=/root/.cache/camoufox-mount python -m camoufox_offline_fetch && \
     test -d /root/.cache/camoufox-mount/camoufox && mkdir -p /camoufox-bundle && \
-    cp -a /root/.cache/camoufox-mount/camoufox/. /camoufox-bundle/
+    cp -a /root/.cache/camoufox-mount/camoufox/. /camoufox-bundle/ && \
+    target=$(PYTHONPATH=/camoufox-deps:/app/scripts CRAWLUTRON_BROWSER_ARCH=$TARGETARCH \
+        python -c 'from camoufox_offline_fetch import target_arch, pinned_build_name; print(pinned_build_name(target_arch()))') && \
+    test -d "/camoufox-bundle/browsers/official/$target" && \
+    test "$(ls -1d /camoufox-bundle/browsers/official/*/ | wc -l)" -eq 1
 
 # The identity pin: only the font groups a linux identity reads. M/MW/W serve a
 # macOS/Windows fingerprint browser_kwargs never requests, and deleting this RUN
 # restores them. The per-OS fontconfigs stay: camoufox rejects an incomplete tree.
+# The trailing tests make the removal falsifiable: a bundle layout that moved past
+# these globs fails the build instead of shipping the groups the pin exists to cut,
+# and a second build directory fails it before the copy carries two browsers in.
 RUN rm -rf /camoufox-bundle/browsers/official/*/fonts/M \
            /camoufox-bundle/browsers/official/*/fonts/MW \
            /camoufox-bundle/browsers/official/*/fonts/W && \
+    test -d /camoufox-bundle/browsers/official/*/fonts/L && \
+    test -d /camoufox-bundle/browsers/official/*/fonts/LMW && \
+    test "$(ls -1d /camoufox-bundle/browsers/official/*/ | wc -l)" -eq 1 && \
     du -sh /camoufox-bundle
 
 # ==========================================

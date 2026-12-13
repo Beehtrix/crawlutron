@@ -99,6 +99,55 @@ renders one page inside it, which is the amd64 proof a pull request can run. A p
 The same probe is runnable locally: `uv build --all-packages --out-dir dist` then
 `.venv/bin/python scripts/check_packaging.py`.
 
+## What the runtime image carries
+
+The image ships exactly one browser build, for the platform the image runs: the
+browser stage exports BuildKit's `TARGETARCH` as `CRAWLUTRON_BROWSER_ARCH`, each
+published platform has its own hashed asset, and the installer refuses an
+architecture it holds no asset for. A build that shares one cache mount with a
+sibling platform can otherwise ship the other platform's browser, so the installer
+removes its cached build before it fetches, and the fetch step then proves the copy
+holds exactly one build, named for the target's digest: the failure is a red build,
+not an image that renders nothing.
+
+The bundle keeps only the font groups a linux identity reads (`L`, `LM`, `LMW`,
+`LW`, and the shared `Inter` and `Metropolis` families). The macOS and Windows
+groups are faces that `browser_kwargs` never asks for; they are the bulk of the
+bundle.
+
+Compressed size is the sum of the image manifest's layer sizes, read back from a
+registry after a single-platform push: `docker images` reports the uncompressed
+size instead, so it cannot confirm these figures.
+
+    docker buildx build --platform linux/arm64 --target runtime -t \
+      localhost:5000/imagerc:arm64 -f apps/service/Dockerfile --push .
+    digest=$(docker buildx imagetools inspect localhost:5000/imagerc:arm64 \
+      --format '{{json .Manifest}}' \
+      | jq -r '.manifests[] | select(.platform.architecture=="arm64") | .digest')
+    curl -s -H 'Accept: application/vnd.oci.image.manifest.v1+json' \
+      http://localhost:5000/v2/imagerc/manifests/$digest | jq '[.layers[].size] | add'
+
+`imagetools inspect` reports a digest's descriptor, not its layers, so the
+registry's own manifest endpoint is what the sum is read from.
+
+| Bundle | Compressed |
+|---|---|
+| every font group the release asset carries | 1.589 GB |
+| linux groups only, one build for the image's platform | 0.789 GB |
+
+Both figures are arm64 builds of this tree; the only difference between them is
+the group removal above.
+
+The render proof runs at pull-request time (`packaging.yml` renders one page in
+the built image) and again before a release pushes it (`scripts/release/image.py`).
+The probe reports what the bundle actually carries, and refuses a bundle whose
+groups are not exactly linux's:
+
+    browser-render-ok (792 linux font face(s) in groups and shared families, runtime fontconfig present)
+
+The marker prints only after a page renders, so a browser that cannot launch
+never reads as a pass.
+
 ## One-time PyPI setup (owner)
 
 Publishing authenticates with **Trusted Publishing**: no PyPI API token is
