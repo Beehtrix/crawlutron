@@ -147,11 +147,11 @@ def test_a_status_code_inside_a_sentence_is_not_transient() -> None:
     assert len(stub.calls) == 1, "only a status token or a known phrase is retried"
 
 
-def test_no_mode_is_a_usage_error() -> None:
+def test_a_bare_invocation_compares_the_labeler_and_writes_nothing() -> None:
     """Kills a mutant whose bare invocation falls through to a repository-wide write."""
-    with pytest.raises(SystemExit) as caught:
-        main([], runner=Stub())
-    assert caught.value.code == 2
+    stub = Stub()
+    assert main([], runner=stub) == 0, "the committed labeler is the manifest render"
+    assert stub.calls == [], "the compare mode reads no issue and writes nothing"
 
 
 def test_two_modes_are_a_usage_error() -> None:

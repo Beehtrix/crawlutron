@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from scripts.labels_classify import missing_fields
 from scripts.labels_manifest import (
     Refusal,
     alias_carriers,
@@ -14,7 +15,6 @@ from scripts.labels_manifest import (
     families,
     load_config,
     milestone_prefix,
-    missing_fields,
     protects,
     sync_plan,
 )
@@ -136,9 +136,9 @@ def test_two_severities_are_a_conflict_that_tags_nothing(tmp_path: Path) -> None
 
 
 def test_a_comma_list_expands_every_value_it_names(tmp_path: Path) -> None:
-    """Kills a mutant that stops at the first token of `Kind: defect, security`."""
-    found, _unknown = derive(manifest(tmp_path), body="Kind: defect, security")
-    assert found == {"kind:defect", "kind:security"}
+    """Kills a mutant that stops at the first token of `Area: transport, tests`."""
+    found, _unknown = derive(manifest(tmp_path), body="Area: transport, tests")
+    assert found == {"area:transport", "area:tests"}
 
 
 def test_a_conventional_title_types_the_issue_and_its_scope(tmp_path: Path) -> None:
