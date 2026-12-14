@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Final, cast
 
 from crawlutron.models.cooldown_diagnostics import CooldownDiagnostics
 from crawlutron.models.crawl_strategy import CrawlStrategy
@@ -44,6 +44,10 @@ from crawlutron.vocabulary.taxonomy import (
 
 BLOCKED_CLASSIFICATIONS = HTTP_BLOCKED_CLASSIFICATIONS | BROWSER_BLOCKED_CLASSIFICATIONS
 
+# The refusal a pin gets when it names a renderer this config lacks. The producer
+# and the pin check below must agree, so both read this name.
+_BROWSER_WORKER_UNAVAILABLE: Final[CrawlError] = "browser_worker_unavailable"
+
 # Failures that mean the pinned strategy is no longer viable, so the chain must
 # unpin and fall back to the base ladder instead of looping on a dead pin.
 PIN_INVALIDATING_CLASSIFICATIONS = frozenset(
@@ -52,6 +56,14 @@ PIN_INVALIDATING_CLASSIFICATIONS = frozenset(
         CrawlClassification.browser_crash.value,
     )
 )
+
+
+def _invalidates_pin(result: EngineCrawlResult) -> bool:
+    """A pin this config cannot serve: a capacity/crash failure, or the
+    missing-renderer refusal this module raises itself."""
+    if result.classification in PIN_INVALIDATING_CLASSIFICATIONS:
+        return True
+    return result.error == _BROWSER_WORKER_UNAVAILABLE
 
 
 @dataclass(frozen=True)
@@ -176,13 +188,15 @@ class _ChainRun:
     async def run_browser(self, strategy: CrawlStrategyName) -> EngineCrawlResult:
         context = self.context
         if context.browser_worker is None:
+            # Our own configuration gap, not a renderer that died mid-page: the
+            # crash label is transient, and a static config would requeue forever.
             return self.terminal_failure(
                 strategy,
-                classification=Classification.browser_crash,
-                error="browser_worker_unavailable",
+                classification=Classification.value_error,
+                error=_BROWSER_WORKER_UNAVAILABLE,
                 diagnostics={
                     "browser_profile": context.policy.browser_profile,
-                    "runtime": {"error": "browser_worker_unavailable"},
+                    "runtime": {"error": _BROWSER_WORKER_UNAVAILABLE},
                 },
             )
         return await browser_strategy_result(
@@ -330,8 +344,8 @@ async def _walk_ladder(
     start: int,
 ) -> EngineCrawlResult:
     """One escalation walk of the full ladder, starting at ``start``. A pin that
-    truncates the ladder may be cleared on a capacity failure so the domain falls
-    back below the pin instead of looping on a dead strategy.
+    truncates the ladder is cleared on a pin-invalidating failure -- a capacity
+    refusal or the missing-renderer verdict -- so the domain re-climbs below it.
     """
     index = start
     fell_back = False
@@ -351,12 +365,7 @@ async def _walk_ladder(
             return replace(result, attempted_strategies=tuple(run.state.attempts))
         # A pin-invalidating failure means the pinned strategy is no longer
         # viable: unpin and re-climb from the base instead of a failure loop.
-        if (
-            start > 0
-            and context.scheduler is not None
-            and not fell_back
-            and result.classification in PIN_INVALIDATING_CLASSIFICATIONS
-        ):
+        if start > 0 and context.scheduler is not None and not fell_back and _invalidates_pin(result):
             context.scheduler.clear_pinned_strategy(context.domain)
             fell_back = True
             index = 0

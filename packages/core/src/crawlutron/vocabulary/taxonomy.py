@@ -216,7 +216,6 @@ TRANSIENT_CLASSIFICATIONS: frozenset[str] = frozenset(
         CrawlClassification.dns_error,
         CrawlClassification.tls_error,
         CrawlClassification.http_error,
-        CrawlClassification.too_many_redirects,
         # A deadline overran: the page was alive, just slow, so a later pass can
         # hit a warm cache or a quieter moment.
         CrawlClassification.navigation_timeout,
@@ -237,10 +236,13 @@ TRANSIENT_CLASSIFICATIONS: frozenset[str] = frozenset(
 NON_TRANSIENT_CLASSIFICATIONS: frozenset[str] = (
     HTTP_BLOCKED_CLASSIFICATIONS
     | FAILED_CLASSIFICATIONS
-    # Fetch-level refusals and the pipeline's own errors. Ours, not the page's:
-    # they resolve only when the caller changes.
+    # Fetch-level refusals, our own pipeline errors, and the origin's routing verdicts:
+    # none is transient -- each resolves only when the caller or the origin changes.
     | _classification_values(
+        # Origin-chosen routing verdicts, not transport faults: a second pass obeys
+        # the same robots rule, or re-walks the identical chain and re-dials it.
         CrawlClassification.robots_disallowed,
+        CrawlClassification.too_many_redirects,
         CrawlClassification.payload_too_large,
         CrawlClassification.http_status_error,
         CrawlClassification.value_error,

@@ -6,6 +6,7 @@ import functools
 import logging
 from collections.abc import Callable, Mapping
 
+import httpx
 from curl_cffi.requests.exceptions import SSLError
 
 from crawlutron.models.http_fetch_result import HttpFetchResult
@@ -64,9 +65,10 @@ async def cffi_fetch(
     *,
     release_stream_noblock: Callable[[object], None] | None = None,
 ) -> HttpFetchResult | None:
-    """The curl_cffi transport behind impersonate=True. Returns None on
-    transport failure so the httpx fallback can serve. TLS-handshake failures
-    propagate -- impersonation never completed."""
+    """The curl_cffi transport behind impersonate=True. Returns None on transport
+    failure so the httpx fallback can serve; TLS failures and redirect loops propagate.
+    A bare ``ValueError`` (a hop's target failing admission) still falls back.
+    """
     # Release superseded clients before any fetch work (pin/DNS included), so
     # a failed pin never leaves a displaced session ownerless.
     await pooled_clients.drain_pending_client_closes()
@@ -76,6 +78,10 @@ async def cffi_fetch(
             store_cookies=store_hop_cookies,
         ).walk(url, headers, timeout_seconds, max_bytes=max_content_length)
     except SSLError:
+        raise
+    except httpx.TooManyRedirects:
+        # The loop is the page's verdict, not a transport failure: falling back
+        # would hand the identical chain to httpx and re-dial every hop.
         raise
     except Exception as error:  # other cffi failures fall back, but visibly
         logger.warning(

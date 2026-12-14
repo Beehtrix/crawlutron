@@ -5,13 +5,14 @@ detail; the occupancy question is now explicit on the record (#314/A3).
 """
 
 from crawlutron.transport.scheduler_domain_state import DomainState
+from crawlutron.transport.scheduler_politeness import PolitenessRegistry
 
 
 def _state(gate_occupancy: int = 0) -> DomainState:
     """A record whose gate holds ``gate_occupancy`` in-flight holders: the real
     DomainGate with occupancy set, so the public contract (not ``_value``) is
     the thing under test."""
-    state = DomainState()
+    state = DomainState("live.test")
     state.gate.occupancy = gate_occupancy
     return state
 
@@ -36,42 +37,53 @@ class TestGateLiveness:
         assert _state(gate_occupancy=1).gate.occupancy == 1
 
 
-class TestCrawlDelayLiveness:
-    """A robots Crawl-delay floor does not keep a record live by itself:
-    only recent activity (ema/last_seen within window) does."""
+class TestActivityWindowLiveness:
+    """Only recent activity (ema/last_seen within window) keeps a crawl record live.
 
-    def _record(self, *, min_delay: float, ema: float | None, last_seen: float | None) -> DomainState:
-        state = DomainState()
-        state.min_delay = min_delay
+    The robots floor is deliberately NOT seeded here: its clock lives on the shared
+    record (``DomainPoliteness.live``), and the cross-crawl rows own that question.
+    """
+
+    def _record(self, *, ema: float | None, last_seen: float | None) -> DomainState:
+        state = DomainState("floor.test")
         state.ema = ema
         state.last_seen = last_seen
         return state
 
-    def test_domain_with_only_crawl_delay_and_stale_activity_is_dead(self):
-        """min_delay > 0 is not liveness: a floor-only record with a stale
-        last_seen is purgeable -- the old short-circuit kept it forever."""
-        state = self._record(min_delay=5.0, ema=100.0, last_seen=0.0)
+    def test_domain_with_only_stale_activity_is_dead(self):
+        """A record whose last_seen is stale is purgeable; nothing else holds it."""
+        state = self._record(ema=100.0, last_seen=0.0)
         assert not state.live(now=1000.0, window=600.0, pin_ttl=300.0)
 
-    def test_domain_with_crawl_delay_and_recent_activity_stays_live(self):
-        """min_delay plus a fresh last_seen/ema is live: liveness now comes
-        from the age check, not the floor alone."""
-        state = DomainState()
-        state.min_delay = 5.0
+    def test_domain_with_recent_activity_stays_live(self):
+        """A fresh last_seen/ema is live: liveness comes from the age check."""
+        state = DomainState("floor.test")
         state.feed_latency(100.0, smoothing=0.2, clock_now=990.0)
         assert state.live(now=1000.0, window=600.0, pin_ttl=300.0)
 
-    def test_domain_with_only_crawl_delay_within_window_stays_live(self):
-        """A floor-only record whose last_seen is inside the window is live
-        through the age check."""
-        state = self._record(min_delay=5.0, ema=100.0, last_seen=990.0)
+    def test_domain_inside_the_window_stays_live(self):
+        """A record whose last_seen is inside the window is live through the age check."""
+        state = self._record(ema=100.0, last_seen=990.0)
         assert state.live(now=1000.0, window=600.0, pin_ttl=300.0)
 
     def test_domain_at_the_window_edge_is_not_live(self):
         """last_seen == now - window is already dead: the check is strict."""
-        state = self._record(min_delay=5.0, ema=100.0, last_seen=400.0)
+        state = self._record(ema=100.0, last_seen=400.0)
         assert not state.live(now=1000.0, window=600.0, pin_ttl=300.0)
 
     def test_domain_just_inside_the_window_stays_live(self):
-        state = self._record(min_delay=5.0, ema=100.0, last_seen=400.0 + 1e-6)
+        state = self._record(ema=100.0, last_seen=400.0 + 1e-6)
         assert state.live(now=1000.0, window=600.0, pin_ttl=300.0)
+
+    def test_a_committed_floor_is_not_liveness_for_the_crawl_row(self):
+        """The floor lives on the shared record, so it never pins THIS crawl's row.
+
+        Killer mutant: re-adding a floor arm to ``DomainState.live`` -- a floor-only
+        row is then kept in the map forever, which is the defect that arm was removed for.
+        """
+        state = DomainState("floor.test", PolitenessRegistry())
+        state.ema = 100.0
+        state.last_seen = 0.0
+        state.politeness.min_delay = 5.0
+
+        assert not state.live(now=1000.0, window=600.0, pin_ttl=300.0)

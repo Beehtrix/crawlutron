@@ -200,6 +200,7 @@ graph LR
     models_extracted_page --> vocabulary_taxonomy
     models_extracted_page --> pydantic
     models_extracted_page --> normalized_url
+    models_fetch_envelope --> models_json_value
     models_fetch_validators --> safety_header_values
     models_fetch_validators --> pydantic
     models_health_response --> pydantic
@@ -1226,6 +1227,7 @@ graph LR
     transport_fetchers --> transport_request_profile
     transport_fetchers --> vocabulary_limits
     transport_fetchers --> curl_cffi
+    transport_fetchers --> httpx
     transport_fetchers --> normalized_url
     transport_fetchers --> url_redaction
     transport_http --> admission_policy
@@ -1267,6 +1269,7 @@ graph LR
     transport_http_cache --> transport_http_response
     transport_http_cache --> transport_request_profile
     transport_http_cache --> vocabulary_taxonomy
+    transport_http_cache --> normalized_url
     transport_http_classify --> admission_render_options
     transport_http_classify --> extraction_classify
     transport_http_classify --> models_classification_evidence
@@ -1372,9 +1375,13 @@ graph LR
     transport_scheduler --> transport_scheduler_domain_state
     transport_scheduler --> transport_scheduler_exceptions
     transport_scheduler --> transport_scheduler_pacing
+    transport_scheduler --> transport_scheduler_politeness
     transport_scheduler --> vocabulary_limits
     transport_scheduler --> vocabulary_taxonomy
     transport_scheduler_delivery --> vocabulary_taxonomy
+    transport_scheduler_domain_state --> transport_scheduler_politeness
+    transport_scheduler_politeness --> runtime_process_state
+    transport_scheduler_politeness --> transport_scheduler_pacing
     transport_timeouts --> transport_render_page
     transport_timeouts --> httpx
     transport_transport --> models_http_fetch_result

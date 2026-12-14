@@ -91,6 +91,16 @@ CLASSIFICATION_BY_EXCEPTION: tuple[tuple[tuple[type[BaseException], ...], Classi
 )
 
 
+def _is_renderer_death(error: BaseException) -> bool:
+    """A renderer that died under the page, told apart from a page that failed.
+
+    Playwright announces it in the message and exposes no stable class, so the subject
+    is narrowed to the browser: a socket's "connection has been closed" is no match.
+    """
+    text = str(error).lower()
+    return "browser has been closed" in text or "target crashed" in text
+
+
 def classify_error_code(exc: BaseException) -> Classification:
     """Map an internal exception to a stable, non-leaking error code -- raw
     exception text can leak DNS paths, so these codes are safe to surface;
@@ -99,6 +109,10 @@ def classify_error_code(exc: BaseException) -> Classification:
     for types, classification in CLASSIFICATION_BY_EXCEPTION:
         if isinstance(exc, types):
             return classification
+    if _is_renderer_death(exc):
+        # Only shapes no type row claims: checked after the table, so an HTTP client's
+        # "connection has been closed" keeps its named verdict, not "browser crash".
+        return Classification.browser_crash
     return Classification.network_error
 
 
