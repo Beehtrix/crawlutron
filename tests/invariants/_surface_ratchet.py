@@ -293,13 +293,15 @@ DECLARED_SURFACE_RATCHET = {
     "packages/core/src/crawlutron/service/error_rendering.py": (5, 2),
     # #1082: admit_webhook_target is the validate-then-admit chokepoint facade.
     "packages/core/src/crawlutron/service/webhooks.py": (16, 14),
-    # #668 raised 18,0 -> 19,0: RATE_LIMITED is the JSON-RPC code the anonymous
-    # meter's /mcp refusal answers with.
+    # #668 raised the row 18,0 -> 19,0 for the anonymous meter's /mcp refusal code
+    # (then RATE_LIMITED, renamed THROTTLED in #2238; the count did not move).
     "packages/mcp/src/crawlutron_mcp/constants.py": (19, 0),
-    "packages/mcp/src/crawlutron_mcp/protocol.py": (6, 6),
-    # #849: the MCP HTTP router relocated to api/mcp_router (wire concern); the
-    # protocol layer imports service only.
-    "packages/mcp/src/crawlutron_mcp/server.py": (5, 4),
+    # #2238: object_params, tool_arguments and ping_response are the doors both
+    # transports consult (handshake + optional members), so neither spells them twice.
+    "packages/mcp/src/crawlutron_mcp/protocol.py": (10, 10),
+    # #849: the MCP HTTP router relocated to api/mcp_router. #2238 raised this row
+    # for initialize_result + sync_method_result, the roster both doors now consult.
+    "packages/mcp/src/crawlutron_mcp/server.py": (8, 6),
     # #714: the MCP crawl doors' projection split (projection enum + projected);
     # handlers.py back under the 500-line ceiling.
     "packages/mcp/src/crawlutron_mcp/crawl_shaping.py": (2, 1),
@@ -309,7 +311,8 @@ DECLARED_SURFACE_RATCHET = {
     # #646/#647/ARCH-1: handlers collapsed; #1374 split tool-result shaping into
     # tool_results.py. #1962 raises 5,4 -> 6,5: `bounded_echo` is the public echo door.
     "packages/mcp/src/crawlutron_mcp/handlers.py": (5, 3),
-    "packages/mcp/src/crawlutron_mcp/tool_results.py": (6, 5),
+    # #2238: the publish decision lives on the object, so `wire_structured` joins it.
+    "packages/mcp/src/crawlutron_mcp/tool_results.py": (6, 6),
     # #646: the one control-plane transition both job doors run, plus its shared 404/409 raisers.
     "packages/core/src/crawlutron/service/job_control.py": (3, 3),
     # #647: the typed job cores both doors run (create/list/get/control/delete).

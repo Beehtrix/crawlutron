@@ -31,6 +31,8 @@ class MachineCode(StrEnum):
     UNKNOWN_TOOL = "unknown_tool"
     UNKNOWN_METHOD = "unknown_method"
     HEADER_MISMATCH = "header_mismatch"
+    INVALID_API_KEY = "invalid_api_key"
+    THROTTLED = "throttled"
 
 
 def error_envelope(code: str, message: str, details: JsonValue | None = None) -> ErrorEnvelope:
@@ -93,11 +95,12 @@ def render_error(error: DomainError, door: ErrorDoor) -> RenderedError:
     # The TypedDict is the wire contract; JsonValue is its closed recursive form.
     wire: JsonValue = cast("JsonValue", envelope)
     if door is ErrorDoor.MCP:
+        # #2238: an error carries no structuredContent; beside ``isError`` it would
+        # contradict the success outputSchema. The envelope still serves other doors.
         wire = {
             "resultType": "complete",
             "content": [{"type": "text", "text": message}],
             "isError": True,
-            "structuredContent": cast("JsonValue", envelope),
         }
     return RenderedError(error.status, error.code, message, details, envelope, wire)
 

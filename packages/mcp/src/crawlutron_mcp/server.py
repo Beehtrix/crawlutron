@@ -1,13 +1,12 @@
-"""MCP 2026-07-28 streamable-HTTP dispatch for ``POST /mcp``.
+"""MCP 2026-07-28 dispatch: the initialize/ping handshake, then discover, list and call.
 
-Stateless protocol: headers validated against the body, ``server/discover`` /
-``tools/list`` / ``tools/call`` dispatched, unknown methods 404 with ``-32601``.
+One implementation serves both doors: the stdio app and the HTTP endpoint.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import cast
+from typing import NoReturn, cast
 
 from pydantic import ValidationError
 
@@ -32,7 +31,11 @@ from crawlutron_mcp.protocol import (
     ProtocolValidationError,
     decode_header_value,
     error_response,
+    object_params,
+    ping_response,
     result_response,
+    server_info,
+    tool_arguments,
     validate_meta,
 )
 from crawlutron_mcp.tool_results import bounded_echo
@@ -47,24 +50,96 @@ def _tool_roster() -> str:
     return ", ".join(spec.name for spec in TOOL_SPECS)
 
 
+def _instructions() -> str:
+    """The usage guidance the handshake and the discovery answer both carry."""
+    return (
+        f"Policy-driven web crawler. Tools: {_tool_roster()}. search discovers public URLs "
+        "from a query (results are not crawled); crawl fetches one or more URLs per the "
+        "/v1/crawl policy; map walks a root's URL frontier; render drives the browser; "
+        "read_crawl_result / read_crawl_trace read a stored crawl response or its trace "
+        "(poll read_crawl_result while a crawl runs); admit checks one URL pre-flight; "
+        "crawl_and_extract returns extracted content; policy_suggestions proposes host "
+        "policy rules from recorded evidence; the job tools manage whole-site crawl jobs "
+        "over /v1/jobs; the watch tools are poll-only URL revalidation watches over "
+        "/v1/watches. Search result titles and snippets are provider-supplied and "
+        "unverified until crawled. The service classifies blocked/challenge outcomes but "
+        "does not bypass CAPTCHAs, WAFs, login, or paywalls."
+    )
+
+
+def _capabilities() -> dict[str, JsonValue]:
+    """The one capability set this server advertises: tools, and nothing else."""
+    return {"tools": {}}
+
+
+def _negotiated_version(params: dict[str, JsonValue]) -> str:
+    """The client's version when we speak it, else our latest: no silent echo."""
+    requested = params.get("protocolVersion")
+    if isinstance(requested, str) and requested in SUPPORTED_PROTOCOL_VERSIONS:
+        return requested
+    return SUPPORTED_PROTOCOL_VERSIONS[-1]
+
+
+def initialize_result(params: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    """The session's first answer: negotiated version, capabilities, server identity."""
+    return {
+        "protocolVersion": _negotiated_version(params),
+        "capabilities": _capabilities(),
+        "serverInfo": server_info(),
+        "instructions": _instructions(),
+    }
+
+
+#: The methods that open a session and therefore precede the _meta ceremony. One set
+#: serves both the transport exemption and the dispatch roster, so the two cannot drift.
+HANDSHAKE_METHODS: frozenset[str] = frozenset({"initialize"})
+
+
+def sync_method_result(
+    method: str, params: dict[str, JsonValue], *, request_id: int | str = 0
+) -> dict[str, JsonValue] | None:
+    """The result for every method but the async ``tools/call``; None names no method.
+
+    One roster serves both doors, so a method added here cannot answer on one and
+    404 on the other.
+    """
+    if isinstance(method, str) and method in HANDSHAKE_METHODS:
+        return initialize_result(params)
+    if method == "ping":
+        return ping_response()
+    if method == "server/discover":
+        return discover_result()
+    if method == "tools/list":
+        _refuse_a_cursor(params, request_id)
+        return tools_list_result()
+    return None
+
+
+def _refuse_a_cursor(params: dict[str, JsonValue], request_id: int | str) -> None:
+    """Refuse a list cursor: every tool list fits one page, so no token was ever issued.
+
+    Silently ignoring the token would answer the same page whatever the client asked for,
+    which is what a client takes as a valid continuation (#2238).
+    """
+    cursor = params.get("cursor")
+    if cursor is None:
+        return
+    raise ProtocolValidationError(
+        400,
+        error_response(
+            request_id,
+            INVALID_PARAMS,
+            "Unknown cursor: the whole tool list is on one page, so no continuation was issued",
+        ),
+    )
+
+
 def discover_result() -> dict[str, JsonValue]:
     return {
         "resultType": "complete",
         "supportedVersions": list(SUPPORTED_PROTOCOL_VERSIONS),
-        "capabilities": {"tools": {}},
-        "instructions": (
-            f"Policy-driven web crawler. Tools: {_tool_roster()}. search discovers public URLs "
-            "from a query (results are not crawled); crawl fetches one or more URLs per the "
-            "/v1/crawl policy; map walks a root's URL frontier; render drives the browser; "
-            "read_crawl_result / read_crawl_trace read a stored crawl response or its trace "
-            "(poll read_crawl_result while a crawl runs); admit checks one URL pre-flight; "
-            "crawl_and_extract returns extracted content; policy_suggestions proposes host "
-            "policy rules from recorded evidence; the job tools manage whole-site crawl jobs "
-            "over /v1/jobs; the watch tools are poll-only URL revalidation watches over "
-            "/v1/watches. Search result titles and snippets are provider-supplied and "
-            "unverified until crawled. The service classifies blocked/challenge outcomes but "
-            "does not bypass CAPTCHAs, WAFs, login, or paywalls."
-        ),
+        "capabilities": _capabilities(),
+        "instructions": _instructions(),
         "ttlMs": DISCOVER_TTL_MS,
         "cacheScope": CACHE_SCOPE,
     }
@@ -102,9 +177,13 @@ def _validate_transport(
 ) -> None:
     """Validate request metadata headers against the body.
 
-    A missing/unsupported protocol-version header is reported before ``_meta``
-    problems so legacy clients (no ``_meta``, no header) get an UnsupportedProtocolVersionError.
+    A missing protocol-version header is -32020 and an unsupported one -32022, both before
+    ``_meta`` is read, so a legacy client (no ``_meta``, no header) is told the version.
     """
+    if isinstance(method, str) and method in HANDSHAKE_METHODS:
+        if method_header is not None and method_header != method:
+            _raise_method_mismatch(request_id)
+        return
     _validate_protocol_version(request_id, protocol_version_header)
     validate_meta(params, request_id)
     _validate_meta_matches_header(request_id, params, protocol_version_header)
@@ -151,17 +230,22 @@ def _validate_meta_matches_header(
         )
 
 
+def _raise_method_mismatch(request_id: int | str) -> NoReturn:
+    """The one refusal for a ``Mcp-Method`` header naming another method."""
+    raise _protocol_error(
+        request_id,
+        HEADER_MISMATCH,
+        "Mcp-Method header does not match the request method",
+        data={"code": MachineCode.HEADER_MISMATCH.value},
+    )
+
+
 def _validate_method_header(request_id: int | str, method: JsonValue, header: str | None) -> None:
     """The Mcp-Method header must exist and name the body's method."""
     if header is None:
         raise _protocol_error(request_id, HEADER_MISMATCH, "Missing required header: Mcp-Method")
     if header != method:
-        raise _protocol_error(
-            request_id,
-            HEADER_MISMATCH,
-            "Mcp-Method header does not match the request method",
-            data={"code": MachineCode.HEADER_MISMATCH.value},
-        )
+        _raise_method_mismatch(request_id)
 
 
 def _validate_name_header(request_id: int | str, params: dict[str, JsonValue], header: str | None) -> None:
@@ -213,8 +297,9 @@ async def call_tool(
     spec = TOOLS_BY_NAME.get(name)
     if spec is None:
         return _unknown_tool(request_id)
-    arguments = params.get("arguments")
-    if not isinstance(arguments, dict):
+    # ``arguments`` is optional in the spec: an omitted or null member is the empty object.
+    arguments = tool_arguments(params)
+    if arguments is None:
         return error_response(request_id, INVALID_PARAMS, "Tool arguments must be an object")
     try:
         payload = spec.request_model(**arguments)
@@ -235,9 +320,12 @@ async def call_tool(
         "resultType": "complete",
         "content": [{"type": "text", "text": result.text}],
         "isError": result.is_error,
-    }
-    if result.structured is not None:
-        success["structuredContent"] = result.structured
+    }  # A client validates structuredContent against the tool's outputSchema, which describes
+    # the success shape: beside ``isError`` it would contradict the error it names, so the
+    # object itself decides what it may publish.
+    published = result.wire_structured()
+    if published is not None:
+        success["structuredContent"] = published
     return result_response(request_id, success)
 
 
@@ -265,13 +353,12 @@ async def _dispatch_method(
     **door,
 ) -> tuple[int, JsonValue | None]:
     """Route one validated method; an unknown method is a 404."""
-    if method == "server/discover":
-        return 200, result_response(request_id, discover_result())
-    if method == "tools/list":
-        return 200, result_response(request_id, tools_list_result())
     if method == "tools/call":
         return 200, await call_tool(request_id, params, settings, shutdown_event, container=container, **door)
-    return 404, _unknown_method(request_id)
+    result = sync_method_result(method, params, request_id=request_id) if isinstance(method, str) else None
+    if result is None:
+        return 404, _unknown_method(request_id)
+    return 200, result_response(request_id, result)
 
 
 def _log_request_failure(method: JsonValue, request_id: int | str, exc: Exception) -> None:
@@ -316,9 +403,9 @@ async def handle_mcp_request(
         return 202, None
     request_id = cast(int | str, body.get("id"))
     method = body.get("method")
-    params = body.get("params")
-    if not isinstance(params, dict):
-        params = {}
+    params = object_params(body)
+    if params is None:
+        return 400, error_response(request_id, INVALID_PARAMS, "Params must be an object")
     try:
         _validate_transport(
             request_id,
@@ -349,4 +436,11 @@ async def handle_mcp_request(
         return 500, error_response(request_id, INTERNAL_ERROR, "Internal error")
 
 
-__all__ = ["discover_result", "handle_mcp_request", "tools_list_result"]
+__all__ = [
+    "HANDSHAKE_METHODS",
+    "discover_result",
+    "handle_mcp_request",
+    "initialize_result",
+    "sync_method_result",
+    "tools_list_result",
+]
