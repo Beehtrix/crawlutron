@@ -13,6 +13,7 @@ from contextlib import closing
 import pytest
 
 from crawlutron.storage.job_store import FrontierEntry, JobStatus
+from crawlutron.storage.migrations.manifest import INT64_EXCLUSIVE_BOUND
 from crawlutron.storage.sqlite_store import table_columns
 from tests._job_store_doubles import frontier, loaded_job, make_job_store, seed_frontier
 from tests._policy_factories import canonical
@@ -251,6 +252,76 @@ class TestMigrationCarriesTheQueue:
             assert [url for _pos, url in urls] == [f"https://example.test/legacy{i}" for i in range(3)], urls
             columns = {column.name for column in table_columns(conn, "crawl_jobs")}
             assert "frontier" not in columns, "the legacy column survived the carry"
+
+    def test_the_carry_refuses_a_legacy_depth_it_cannot_store(self, tmp_path):
+        """A legacy 10**30 depth must not stop the whole database from opening.
+
+        Killer mutant: drop the ceiling from ``_entries`` -- the INSERT then raises
+        the untyped ``OverflowError`` this row replaces with one refused entry.
+        """
+        _apply, _rollback, store, job = self._rescued(tmp_path)
+        with closing(sqlite3.connect(store.db_path)) as conn:
+            # A database the migration is rescuing: the legacy column is back
+            # (as a pre-0006 row would carry it) and the table is empty.
+            conn.execute("ALTER TABLE crawl_jobs ADD COLUMN frontier TEXT NOT NULL DEFAULT '[]'")
+            conn.execute(
+                "UPDATE crawl_jobs SET frontier = ? WHERE job_id = ?",
+                (
+                    json.dumps(
+                        [
+                            {"url": "https://example.test/legacy-huge", "depth": 10**30},
+                            {"url": "https://example.test/legacy-ok", "depth": 3},
+                        ]
+                    ),
+                    job.job_id,
+                ),
+            )
+            conn.execute('DELETE FROM "crawl_job_frontier" WHERE job_id = ?', (job.job_id,))
+
+            _apply(conn)
+
+            urls = [
+                row[0]
+                for row in conn.execute(
+                    'SELECT url FROM "crawl_job_frontier" WHERE job_id = ? ORDER BY pos',
+                    (job.job_id,),
+                ).fetchall()
+            ]
+        assert urls == ["https://example.test/legacy-ok"], urls
+
+    @pytest.mark.parametrize(
+        ("depth", "carried"),
+        [(INT64_EXCLUSIVE_BOUND - 1, True), (INT64_EXCLUSIVE_BOUND, False)],
+        ids=["last-storable", "first-unstorable"],
+    )
+    def test_the_carry_fence_is_symmetric_at_the_column_bound(self, tmp_path, depth, carried):
+        """The carry keeps the last storable depth and drops the first unstorable one.
+
+        Killer mutant: move the ceiling by one either way -- ``>`` carries
+        ``bound`` and ``>= bound - 1`` drops ``bound - 1``; exactly one id reds.
+        """
+        _apply, _rollback, store, job = self._rescued(tmp_path)
+        with closing(sqlite3.connect(store.db_path)) as conn:
+            conn.execute("ALTER TABLE crawl_jobs ADD COLUMN frontier TEXT NOT NULL DEFAULT '[]'")
+            conn.execute(
+                "UPDATE crawl_jobs SET frontier = ? WHERE job_id = ?",
+                (
+                    json.dumps([{"url": "https://example.test/legacy-bound", "depth": depth}]),
+                    job.job_id,
+                ),
+            )
+            conn.execute('DELETE FROM "crawl_job_frontier" WHERE job_id = ?', (job.job_id,))
+
+            _apply(conn)
+
+            urls = [
+                row[0]
+                for row in conn.execute(
+                    'SELECT url FROM "crawl_job_frontier" WHERE job_id = ? ORDER BY pos',
+                    (job.job_id,),
+                ).fetchall()
+            ]
+        assert urls == (["https://example.test/legacy-bound"] if carried else []), urls
 
     def test_the_rollback(self, tmp_path):
         _apply, rollback_step, store, job = self._rescued(tmp_path)
