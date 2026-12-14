@@ -149,10 +149,13 @@ def _resolved_items(
 
 
 async def _renew_claim_and_save(job_store: JobStore, job_id: str, token: str, job: CrawlJobState) -> bool:
+    """Renew the claim, then persist; False when the claim or the row fence refused.
+
+    A refused save abandons the batch rather than ticking over a stale snapshot.
+    """
     if await renew_claim(job_store, job_id, token) is False:
         return False
-    await job_store.asave(job)
-    return True
+    return await job_store.asave(job)
 
 
 async def _run_batch(
@@ -266,8 +269,19 @@ async def _run_job_body(
     context = JobAdmissionContext.create(job.policy, job.tier, settings, fetch_and_decode)
     container = EffectContainer()
     if context.max_depth > 0 and context.seed_sitemaps:
+        # The attempt loop hands one object to every pass, and a previous pass spent
+        # its generation on this save, so re-read: the fence must judge this pass.
+        reloaded = await job_store.areload_state(job_id)
+        if reloaded is None or reloaded.claimed_by != token:
+            return
+        # The reload carries no accumulators, so keep this pass's: the reload is
+        # authoritative for the row (what the fence judges), never for the history.
+        job = replace(reloaded, results=job.results, visited=job.visited, visited_mark=job.visited_mark)
         await _seed_job_sitemaps(job, context, container)
-        await job_store.asave(job)
+        if not await job_store.asave(job):
+            # A refusal from a fresh snapshot means the caller deleted the row
+            # between the reload and this write.
+            return
     await _run_claimed_loop(
         job, job_id, job_store, settings, shutdown_event, context, token, container, priority=priority
     )
