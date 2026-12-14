@@ -151,20 +151,35 @@ async def await_until(
         await asyncio.sleep(0)
 
 
-async def bounded_join(event: asyncio.Event, task: asyncio.Task[None]) -> None:
-    """Release ``event``, then join ``task`` inside the hang guard. The suite's one bounded-join door: a task
-    still running after its release fails here by name, and a repeat call sees the done task."""
+def _target_failure(task: asyncio.Task[None]) -> None:
+    """Re-raise the target's own failure: ``asyncio.wait`` never retrieves it, so a crash would
+    otherwise read as a clean join."""
+    if not task.cancelled():
+        task.result()
+
+
+async def bounded_join(
+    event: asyncio.Event, task: asyncio.Task[None], *, guard: float = HANG_GUARD_SECONDS
+) -> None:
+    """Release ``event``, then join ``task``: one ``guard`` window for the release and one for the
+    cancel that follows. A task outliving both fails here naming which, a cancelled target is a
+    result, a cancelled JOINER propagates, and a target that died of its own error re-raises it."""
     event.set()
     if task.done():
+        _target_failure(task)
         return
-    try:
-        await asyncio.wait_for(task, timeout=HANG_GUARD_SECONDS)
-    except TimeoutError as exc:
-        raise AssertionError(
-            f"the joined task never stopped within {HANG_GUARD_SECONDS}s: the event it "
-            "was released by did not end it"
-        ) from exc
-    assert task.done()
+    _done, pending = await asyncio.wait({task}, timeout=guard)
+    if pending:
+        task.cancel()
+        _done, still = await asyncio.wait({task}, timeout=guard)
+        verdict = (
+            f"is still running after the cancel the door sent it, {guard}s later"
+            if still
+            else f"stopped only after the door sent its cancel, inside its {guard}s window"
+        )
+        cause = None if still or task.cancelled() else task.exception()
+        raise AssertionError(f"the joined task outlived its release window and {verdict}") from cause
+    _target_failure(task)
 
 
 class SleepRecorder:
