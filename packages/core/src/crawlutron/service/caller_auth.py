@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 from crawlutron.models.caller_identity import CallerIdentity
 from crawlutron.models.caller_key import CallerKey
 from crawlutron.models.quota_count import validated_quota
-from crawlutron.service.errors import CookieNamespaceRefusal, QuotaRefusal
+from crawlutron.service.errors import CookieNamespaceRefusal, DomainError, QuotaRefusal
 from crawlutron.transport.cookie_jar import COOKIE_NAMESPACE
 from crawlutron.transport.request_profile import cookie_namespace_for
 
@@ -160,11 +160,12 @@ async def admit(
     *,
     tracking: Tracking,
     payload: PolicyCarrier | None = None,
+    row_backed: bool = False,
 ) -> AsyncGenerator[str]:
-    """Admit one request: resolve the page bound, the quotas, the cookie namespace.
+    """Admit one request: the page bound, the quotas, the cookie namespace.
 
-    One durable reservation under BEGIN IMMEDIATE (store write lock = cross-worker
-    mutex) for both doors; the asyncio lock serializes in-process callers only.
+    A slot door reserves one slot under BEGIN IMMEDIATE; ``row_backed`` is the door that
+    inserts its own row, whose transaction counts rows and slots instead.
     """
     active = caller if caller is not None else anonymous_caller()
     resolved = resolve_page_limit(active, requested_pages)
@@ -173,28 +174,30 @@ async def admit(
     check_page_quota(active, resolved)
     job_store = tracking.job_store
     concurrency_tracker = tracking.concurrency_tracker
+    if row_backed:
+        if job_store is None:
+            raise DomainError(500, "job_store_unwired", "A row-backed door admitted without a job store")
+        yield active.caller_id
+        return
     if concurrency_tracker is None:
+        # No register at all: this process counts rows alone, so every admit here sees them.
         active_count = (
             await job_store.aactive_count_for_caller(active.caller_id) if job_store is not None else 0
         )
         check_concurrency_quota(active, active_count)
         yield active.caller_id
         return
-    # One admit at a time per caller: the store's write lock (BEGIN IMMEDIATE)
-    # is the cross-worker mutex; the asyncio lock only serializes in-process.
+    # One admit at a time per caller in this process; the store's write lock (BEGIN
+    # IMMEDIATE) is the cross-worker mutex, and it now sees the whole count.
     async with concurrency_tracker.slot_lock(active.caller_id):
-        job_active = (
-            await job_store.aactive_count_for_caller(active.caller_id) if job_store is not None else 0
-        )
-        active_count = job_active + await concurrency_tracker.sync_in_flight(active.caller_id)
-        check_concurrency_quota(active, active_count)
-        # One durable reservation under BEGIN IMMEDIATE (store write lock =
-        # cross-worker mutex); asyncio lock never decides quota.
-        await concurrency_tracker.reserve(
-            active.caller_id,
-            max_concurrency=active.max_concurrency,
-            already_active=job_active,
-        )
+        if not concurrency_tracker.durable:
+            # A register with no coordination file exists only in a harness (main.py binds one), so
+            # the durable transaction decides the count; this lock guards the slots and rows read here.
+            active_count = await concurrency_tracker.sync_in_flight(active.caller_id)
+            if job_store is not None:
+                active_count += await job_store.aactive_count_for_caller(active.caller_id)
+            check_concurrency_quota(active, active_count)
+        await concurrency_tracker.reserve(active.caller_id, max_concurrency=active.max_concurrency)
     try:
         yield active.caller_id
     finally:
