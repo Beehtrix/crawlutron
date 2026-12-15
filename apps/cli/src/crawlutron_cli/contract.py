@@ -32,11 +32,11 @@ __all__ = [
 #: The oldest service build the CLI's discovery contract was written against.
 MIN_SUPPORTED_SERVICE_VERSION = "0.6.0"
 
-#: Links the CLI dials (liveness, result retrieval, trace) plus the caps door.
+#: Links the discovery contract requires (liveness, result retrieval, trace) plus the caps door.
 _REQUIRED_LINKS = ("liveness", "capabilities", "result_retrieval", "trace")
 
-#: The operation the crawl command performs; matched by terminal segment so a
-#: service that moves the path is followed rather than refused.
+#: The operation the crawl command performs; the advertised path must end in it and
+#: be admitted as /v<digits>/crawl (one trailing slash allowed).
 _CRAWL_OPERATION = "crawl"
 
 
@@ -55,7 +55,6 @@ class ServiceContract:
     crawl_path: str
     result_template: str
     trace_template: str
-    health_path: str
 
 
 #: The documented routes an older service serves without a discovery record.
@@ -63,7 +62,6 @@ DEFAULT_CONTRACT = ServiceContract(
     crawl_path="/v1/crawl",
     result_template="/v1/crawl/{request_id}",
     trace_template="/v1/crawl/{request_id}/trace",
-    health_path="/health",
 )
 
 
@@ -104,7 +102,7 @@ def _links(well_known: dict[str, JsonValue]) -> dict[str, str]:
 
 
 def _crawl_path(well_known: dict[str, JsonValue]) -> str:
-    """The advertised POST door whose terminal segment names the crawl operation."""
+    """The advertised /v<digits>/crawl door, with an optional trailing slash."""
     advertised = well_known.get("recommended_endpoints")
     if not isinstance(advertised, list):
         raise ContractMismatch(f"{WELL_KNOWN_LINK} does not advertise recommended_endpoints")
@@ -112,11 +110,25 @@ def _crawl_path(well_known: dict[str, JsonValue]) -> str:
         if not isinstance(entry, str):
             continue
         method, _, path = entry.partition(" ")
-        if method == "POST" and path.rstrip("/").rsplit("/", 1)[-1] == _CRAWL_OPERATION:
-            return _dialable_path(path, what="advertised crawl path")
+        if method != "POST" or path.rstrip("/").rsplit("/", 1)[-1] != _CRAWL_OPERATION:
+            continue
+        candidate = _dialable_path(path, what="advertised crawl path")
+        if _is_admitted_crawl_route(candidate):
+            return candidate
     raise ContractMismatch(
         f"{WELL_KNOWN_LINK} advertises no POST {_CRAWL_OPERATION} endpoint; advertised: {advertised!r}"
     )
+
+
+def _is_admitted_crawl_route(path: str) -> bool:
+    """True only for /v<digits>/crawl with at most one trailing slash."""
+    segments = path[1:].split("/")
+    if segments and segments[-1] == "":
+        segments.pop()
+    if len(segments) != 2:
+        return False
+    version, operation = segments
+    return version.startswith("v") and version[1:].isdigit() and operation == _CRAWL_OPERATION
 
 
 def _dialable_path(path: str, *, what: str) -> str:
@@ -217,5 +229,4 @@ def prove_contract(client: httpx.Client, base_url: str) -> ServiceContract:
         crawl_path=_crawl_path(well_known),
         result_template=_template(links, "result_retrieval"),
         trace_template=_template(links, "trace"),
-        health_path=links["liveness"],
     )
