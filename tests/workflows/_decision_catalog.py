@@ -141,6 +141,15 @@ def test_issue_edits_tag_with_the_narrow_write_scope() -> None:
         )
 
 
+@decision("release-verify", Decision.NO_WRITE_SCOPES, jobs=("verify",))
+def test_the_post_release_verifier_holds_read_scopes_only() -> None:
+    """The verifier reads the index and the Actions API; it writes to neither."""
+    item = workflow("release-verify")
+    assert set(item.on_) == {"workflow_run"}
+    scopes = [*item.permissions.values(), *item.jobs["verify"].permissions.values()]
+    assert PermissionLevel.WRITE not in scopes
+
+
 @decision("weekly", Decision.MUTATION_RETIRED, jobs=())
 def test_weekly_has_no_mutation_testing_job() -> None:
     assert "mutation-testing" not in workflow("weekly").jobs

@@ -9,7 +9,7 @@ import asyncio
 import itertools
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 
 from crawlutron.models.json_value import JsonValue
 from crawlutron.runtime.pressure_sizing import ResourceGate
@@ -54,6 +54,12 @@ def lag_clock(lag: float, interval: float = 0.05) -> Clock:
     step = interval + lag
     calls = itertools.count()
     return lambda: next(calls) * step
+
+
+def stepped_clock[T](readings: Iterable[T]) -> Callable[[], T]:
+    """A clock returning each supplied reading in order: the nth read is the nth value."""
+    ticks = iter(readings)
+    return lambda: next(ticks)
 
 
 async def scripted_sleep(seconds: float) -> None:
@@ -319,4 +325,5 @@ __all__ = [
     "parking_clock",
     "recorder",
     "scripted_sleep",
+    "stepped_clock",
 ]
