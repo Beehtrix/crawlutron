@@ -10,6 +10,7 @@ import zipfile
 from collections.abc import Callable, Iterator
 
 from crawlutron_extract.limits import ExtractLimits, apply_caps, empty_result
+from crawlutron_extract.pdf_inflate import ZLIB_DAMAGE_ERRORS
 from safe_url.safe_regex import (
     DEFAULT_MATCH_TIMEOUT_SECONDS,
     compile_bounded,
@@ -67,24 +68,66 @@ def _open_zip(content: bytes) -> zipfile.ZipFile | None:
         return None
 
 
-#: Raised internally when a zip member breaches a per-member or cumulative cap;
-#: _zip_frame converts it to a refused container result with a named flag.
+#: Raised internally when a zip member is refused: over a cap, or undecodable
+#: (damaged stream, CRC mismatch, encrypted entry). _zip_frame converts it to a flag.
 class _ZipMemberRefused(Exception):
-    """Internal signal: a zip member exceeded its size cap."""
+    """Internal signal: a zip member breached a cap or could not be inflated."""
+
+
+#: Damage the frame raises whatever the codec: a CRC mismatch or a truncated local
+#: header, and a method zipfile refuses before it ever picks a decompressor.
+_ZIP_FRAME_DAMAGE: tuple[type[Exception], ...] = (zipfile.BadZipFile, NotImplementedError)
+
+
+def _member_damage() -> dict[int, tuple[type[Exception], ...]]:
+    """Each codec's own damage, keyed by the method zipfile picks per MEMBER.
+
+    bzip2 raises ``OSError`` and lzma ``LZMAError`` (measured over blanked, truncated
+    and header-wiped members); lzma is optional, so its row exists only when importable.
+    """
+    damage: dict[int, tuple[type[Exception], ...]] = {
+        zipfile.ZIP_STORED: (),
+        zipfile.ZIP_DEFLATED: ZLIB_DAMAGE_ERRORS,
+        zipfile.ZIP_BZIP2: (OSError,),
+    }
+    try:
+        from lzma import LZMAError
+    except ImportError:  # a build without liblzma cannot dispatch ZIP_LZMA at all
+        return damage
+    damage[zipfile.ZIP_LZMA] = (LZMAError,)
+    return damage
+
+
+#: bzip2 raises OSError, lzma LZMAError -- one codec's tuple is the #1670 hole.
+_ZIP_MEMBER_DAMAGE = _member_damage()
+
+#: General-purpose flag bits that make zipfile refuse an entry: encrypted, strong encryption.
+_ZIP_ENCRYPTED_FLAGS = 0x1 | 0x40
 
 
 def _read_zip_member(
     zf: zipfile.ZipFile, name: str, limits: ExtractLimits, budget: dict[str, int]
 ) -> bytes | None:
-    """Read a zip member under per-member/cumulative inflated caps; refuse."""
+    """Read a zip member under per-member/cumulative inflated caps; refuse.
+
+    A read can fail only for the frame (CRC/header, unsupported method) or the member's
+    own codec damage; a fault with no row surfaces instead of being relabelled.
+    """
     try:
         info = zf.getinfo(name)
     except KeyError:
         return None
     if info.file_size > limits.max_zip_member_bytes:
         raise _ZipMemberRefused("zip_member_exceeds_member_cap")
-    with zf.open(info) as fh:
-        inflated = fh.read(limits.max_zip_member_bytes + 1)
+    if info.flag_bits & _ZIP_ENCRYPTED_FLAGS:
+        raise _ZipMemberRefused("corrupt_container")
+    # The fence is the member's own codec row; a fault with no row surfaces.
+    damage = _ZIP_FRAME_DAMAGE + _ZIP_MEMBER_DAMAGE.get(info.compress_type, ())
+    try:
+        with zf.open(info) as fh:
+            inflated = fh.read(limits.max_zip_member_bytes + 1)
+    except damage as corrupt:
+        raise _ZipMemberRefused("corrupt_container") from corrupt
     budget["used"] += len(inflated)
     if budget["used"] > limits.max_zip_inflated_bytes:
         raise _ZipMemberRefused("zip_inflated_exceeds_cumulative_cap")
@@ -154,7 +197,7 @@ def _zip_frame(
     """Open zip; ``read_members(zf, flags, limits, budget)`` returns extracted text or None on DTD refusal.
 
     Security: entry-count cap, no ``../`` traversal, duplicate-entry last-wins,
-    ratio-bomb refusal, per-member cap, cumulative inflated-byte budget.
+    ratio-bomb refusal, per-member cap, cumulative budget, undecodable member.
     """
     zf = _open_zip(content)
     if zf is None:
