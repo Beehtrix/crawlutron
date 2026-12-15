@@ -189,6 +189,93 @@ def test_a_valid_pair_keeps_its_value_and_only_an_assumption_is_announced(capsys
         assert announced in err and "assuming" in err, err
 
 
+def test_a_real_typo_still_resolves_and_the_assumption_is_said_aloud(capsys):
+    """Failure direction of the whole door: a plausible typo must still be answered."""
+    code, body, err = _accepted(capsys, [_CRAWL_URL, "--max-pagess", "3"])
+    assert code == EXIT_SUCCESS, err
+    assert _nested(body, "policy", "limits", "max_pages") == 3, body
+    assert "assuming '--max-pagess' means '--max-pages'" in err, err
+
+
+def test_an_attached_short_value_is_a_working_call_not_a_typo(capsys):
+    """Kills reading option strings only: ``-ojsonl`` is ``-o jsonl``, argparse's own
+    attached-value spelling, and must reach the service rather than be refused (#2304)."""
+    code, body, err = _accepted(capsys, [_CRAWL_URL, "-ojsonl"])
+    assert code == EXIT_SUCCESS, err
+    assert body.get("output_format") == "jsonl", body
+    assert "is not an option" not in err and "assuming" not in err, err
+
+
+@pytest.mark.parametrize(("option", "value"), [("--key", "-abc"), ("--webhook", "-x")])
+def test_a_value_beside_an_option_is_blamed_by_argparse_for_the_option(capsys, option, value):
+    """Kills blaming the value: ``--key -abc`` must say the key has no argument, never
+    that ``-abc`` is an option nobody typed."""
+    code, err = _refusal(capsys, [_CRAWL_URL, option, value])
+    assert code == EXIT_USAGE
+    assert f"argument {option}: expected one argument" in err, err
+    assert "is not an option" not in err, f"the value was blamed for its own spelling: {err}"
+
+
+def test_the_terminator_hands_every_later_token_to_the_positional(capsys):
+    """Kills inspecting past ``--``: after it, ``--zzz`` is a value, not an option."""
+    parser = SafeArgumentParser(prog="demo")
+    parser.add_argument("target", nargs="?")
+    parsed = parser.parse_args(["--", "--zzz"])
+    assert parsed.target == "--zzz", parsed
+    assert capsys.readouterr().err == ""
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [(["-o", "jsonl"], "jsonl"), (["-ojson"], "json"), (["-ojsonl"], "jsonl")],
+)
+def test_a_spelling_argparse_accepts_is_left_alone(capsys, argv, expected):
+    """Quiet row: the exact and attached spellings of one option stay silent."""
+    parser = console_parser("demo", (Flag("-o", help="output", metavar="FORMAT"),))
+    assert parser.parse_args(argv).o == expected, argv
+    assert capsys.readouterr().err == ""
+
+
+def test_help_stays_a_working_call(capsys):
+    """Quiet row: ``-h`` is a short flag, not a value and not a typo."""
+    parser = SafeArgumentParser(prog="demo")
+    with pytest.raises(SystemExit) as exit_hook:
+        parser.parse_args(["-h"])
+    assert exit_hook.value.code == 0
+    assert capsys.readouterr().err == ""
+
+
+def test_a_variadic_option_stops_at_the_next_option_so_its_typo_is_read(capsys):
+    """Kills swallowing an option as a variadic value: ``--prety`` after ``--strategy``
+    is still the flag it meant."""
+    parser = SafeArgumentParser(prog="demo")
+    parser.add_argument("--strategy", nargs="+")
+    parser.add_argument("--pretty", action="store_true")
+    parsed = parser.parse_args(["--strategy", "http", "--prety"])
+    assert parsed.strategy == ["http"] and parsed.pretty is True, parsed
+    assert "'--pretty'" in capsys.readouterr().err
+
+
+def test_a_fixed_arity_option_owns_exactly_its_values(capsys):
+    """Kills blaming a value for its spelling: both of ``--pair``'s tokens are values,
+    even when they begin with a dash."""
+    parser = SafeArgumentParser(prog="demo")
+    parser.add_argument("--pair", nargs=2)
+    parsed = parser.parse_args(["--pair", "-x", "-y"])
+    assert parsed.pair == ["-x", "-y"], parsed
+    assert capsys.readouterr().err == ""
+
+
+def test_an_optional_value_yields_to_the_next_option(capsys):
+    """Kills a scanner that treats ``?`` as always consuming: the typo'd flag still reads."""
+    parser = SafeArgumentParser(prog="demo")
+    parser.add_argument("--maybe", nargs="?")
+    parser.add_argument("--pair", nargs=2)
+    parsed = parser.parse_args(["--maybe", "--pari", "x", "y"])
+    assert parsed.maybe is None and parsed.pair == ["x", "y"], parsed
+    assert "'--pair'" in capsys.readouterr().err
+
+
 def test_a_door_with_an_unknown_argument_offers_no_fabricated_example(capsys):
     """Kills an invented example: a positional this door cannot fill gets the help door only."""
     parser = SafeArgumentParser(prog="demo")

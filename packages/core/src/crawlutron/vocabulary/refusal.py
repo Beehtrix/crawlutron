@@ -19,6 +19,10 @@ CLOSE_ENOUGH = 0.75
 #: spellings are equally plausible and naming one would be a guess dressed as an answer.
 _CLEAR_LEAD = 0.1
 
+#: The whole-name score under which the per-word rescue may still speak; a name already
+#: close as a whole is answered by that score, or its word term inverts a negation.
+_WORD_FLOOR = CLOSE_ENOUGH
+
 
 def _folded(name: str) -> str:
     """One spelling for comparison: the dashes dropped, and what is left read as underscores."""
@@ -51,15 +55,17 @@ def _edits(typed: str, accepted: str) -> int:
 
 
 def _similarity(typed: str, accepted: str) -> float:
-    """How close one folded name is to another, over the whole word and over each of its words.
+    """How close one name is to another, by the whole spelling and by each of its words.
 
-    A person who knows a flag from another tool prefixes it (``--crawl-tiemout``), so the
-    last word of what they typed is weighed against the whole accepted name too.
+    A prefixed flag (``--crawl-tiemout``) is rescued by its last word, but only under the
+    whole-name floor: past it that 1.000 inverted ``--na-robots`` into ``--robots``.
     """
     whole = max(
         SequenceMatcher(None, typed, accepted).ratio(),
         1.0 - _edits(typed, accepted) / max(len(typed), len(accepted), 1),
     )
+    if whole >= _WORD_FLOOR:
+        return whole
     named = max(
         (
             max(

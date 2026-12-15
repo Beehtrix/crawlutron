@@ -7,6 +7,7 @@ pydantic error list against the model that produced it, so every impossible key 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from typing import get_origin
 
 from pydantic import BaseModel
 
@@ -22,13 +23,46 @@ _EXTRA_KEY = "extra_forbidden"
 _TRANSPORT_SCOPES = frozenset({"body", "query", "path", "header", "cookie"})
 
 
+def _is_mapping(annotation: object) -> bool:
+    """True when this annotation is a mapping shape, whose keys are not field names."""
+    origin = get_origin(annotation)
+    return isinstance(origin, type) and issubclass(origin, Mapping)
+
+
 def _sub_model(annotation: object) -> type[BaseModel] | None:
-    """The request model a field's annotation holds, through an Optional or a union member."""
+    """The request model a field's annotation holds, through an Optional or a union member.
+
+    A mapping is not a sub-model: its value model sits behind a key, so that shape is
+    :func:`_mapping_value`'s to answer, not this door's (#2305).
+    """
+    if _is_mapping(annotation):
+        return None
     if isinstance(annotation, type) and issubclass(annotation, BaseModel):
         return annotation
     for member in getattr(annotation, "__args__", ()):
+        if _is_mapping(member):
+            continue
         if isinstance(member, type) and issubclass(member, BaseModel):
             return member
+    return None
+
+
+def _mapping_value(annotation: object) -> type[BaseModel] | None:
+    """The request model a mapping's values hold, through an Optional wrapper.
+
+    ``validators: dict[str, FetchValidators]`` reaches ``FetchValidators`` only after the
+    map key, so a mistyped member field is answered by this door rather than by nothing.
+    """
+    if _is_mapping(annotation):
+        args = getattr(annotation, "__args__", ())
+        holder = args[-1] if args else None
+        return holder if isinstance(holder, type) and issubclass(holder, BaseModel) else None
+    for member in getattr(annotation, "__args__", ()):
+        if member is annotation:
+            continue
+        found = _mapping_value(member)
+        if found is not None:
+            return found
     return None
 
 
@@ -45,18 +79,25 @@ def _model_path(loc: Sequence[object]) -> list[str]:
 
 
 def _refusing_model(schema: type[BaseModel] | None, path: Sequence[str]) -> type[BaseModel] | None:
-    """The model that owns the last name of ``path``, or None when a name is not a field.
+    """The model that owns the key set a path's last name was refused against.
 
-    A nested typo is answered by the model that owns it: ``policy.limits.max_pagess`` is
-    ``CrawlPolicyLimits``' key set, not the nine names of the request body.
+    A mapping field is walked through its key, so a typo inside ``validators`` is answered
+    by ``FetchValidators`` itself instead of dead-ending (#2305).
     """
-    model = schema
-    for part in path:
+    model: type[BaseModel] | None = schema
+    index = 0
+    while index < len(path):
         if model is None:
             return None
-        field = model.model_fields.get(part)
+        field = model.model_fields.get(path[index])
         if field is None:
             return None
+        member = _mapping_value(field.annotation)
+        if member is not None:
+            index += 2  # the mapping key itself is not a field name
+            model = member
+            continue
+        index += 1
         model = _sub_model(field.annotation)
     return model
 

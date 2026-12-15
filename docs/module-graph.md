@@ -1467,6 +1467,7 @@ graph LR
     contract --> safety_json_safe
     contract --> httpx
     dispatch --> console
+    dispatch --> vocabulary_refusal
     output --> safety_json_safe
     preflight --> console
     preflight --> service_error_rendering

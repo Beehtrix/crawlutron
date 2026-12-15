@@ -93,30 +93,53 @@ class SafeArgumentParser(argparse.ArgumentParser):
     def _read_intent(self, argv: Sequence[str]) -> list[str]:
         """A near-miss becomes the flag it meant, named aloud; a stranger is refused here.
 
-        One plausible neighbour is honoured and printed; two are named; none gets the set.
-        A unique prefix is argparse's own abbreviation, so it stays a working call.
+        One plausible neighbour is honoured, two are named, none gets the set. A token due
+        to an option's value is never read as an option, and neither is an attached value.
         """
         known = {option for action in self._actions for option in action.option_strings}
         accepted = sorted(known)
+        actions = {option: action for action in self._actions for option in action.option_strings}
         resolved: list[str] = []
-        for token in argv:
-            name = _option_name(token)
-            if name is None or name in known:
-                resolved.append(token)
+        owed = 0  # value tokens still due to the option just read
+        open_ended = False  # a variadic action keeps taking values until an option appears
+        index = 0
+        while index < len(argv):
+            argument = argv[index]
+            if argument == "--":
+                resolved.extend(argv[index:])
+                break
+            if open_ended and _option_name(argument) is not None:
+                open_ended = False
+            if open_ended or owed:
+                resolved.append(argument)
+                owed = 0 if open_ended else owed - 1
+                index += 1
                 continue
+            name = _option_name(argument)
+            if name is None or name in known:
+                resolved.append(argument)
+                action = actions.get(name) if name is not None else None
+                if action is not None and _consumes_value(action) and not _carries_value(argument):
+                    following = argv[index + 1] if index + 1 < len(argv) else None
+                    owed, open_ended = _pending_values(action, following)
+                index += 1
+                continue
+            shown = argument.split("=", 1)[0]
             if name.startswith("--"):
                 prefixes = [option for option in accepted if option.startswith(name)]
                 if len(prefixes) == 1:
-                    resolved.append(token)
+                    resolved.append(argument)
+                    index += 1
                     continue
                 if prefixes:
-                    self._refuse_option(name, prefixes, accepted)
+                    self._refuse_option(shown, prefixes, accepted)
             candidates = nearest_names(name, accepted)
             if len(candidates) == 1:
-                self._print_message(f"{self.prog}: assuming {name!r} means {candidates[0]!r}\n", sys.stderr)
-                resolved.append(token.replace(name, candidates[0], 1))
+                self._print_message(f"{self.prog}: assuming {shown!r} means {candidates[0]!r}\n", sys.stderr)
+                resolved.append(argument.replace(name, candidates[0], 1))
+                index += 1
                 continue
-            self._refuse_option(name, candidates, accepted)
+            self._refuse_option(shown, candidates, accepted)
         return resolved
 
     def _refuse_option(self, name: str, candidates: Sequence[str], accepted: Sequence[str]) -> NoReturn:
@@ -157,16 +180,45 @@ class SafeArgumentParser(argparse.ArgumentParser):
 
 
 def _option_name(token: str) -> str | None:
-    """The option a token names (``--key=v`` is ``--key``), or None when it is not an option.
+    """The option a token names, or None; ``--key=v`` is ``--key`` and ``-ojson`` is ``-o``.
 
-    A negative number is a value, not an option: argparse reads it that way and so must any
-    refusal that claims to know what the caller typed.
+    A short option reads its value out of the same token, and a negative number is a value.
     """
     if not token.startswith("-"):
         return None
     name = token.split("=", 1)[0]
-    letter = name[2:] if name.startswith("--") else name[1:]
-    return name if letter and letter[0].isalpha() else None
+    if name.startswith("--"):
+        return name if len(name) > 2 and name[2].isalpha() else None
+    short = name[:2]
+    return short if len(short) == 2 and short[1].isalpha() else None
+
+
+def _consumes_value(action: argparse.Action) -> bool:
+    """True when this action reads the token after it as a value, never as an option."""
+    return action.nargs != 0
+
+
+def _carries_value(token: str) -> bool:
+    """True when the option token brings its own value: ``--key=v`` and ``-ojson`` alike."""
+    if "=" in token:
+        return True
+    name = _option_name(token)
+    return name is not None and len(token) > len(name)
+
+
+def _pending_values(action: argparse.Action, following: str | None) -> tuple[int, bool]:
+    """The value tokens still due after this option: ``(count, open_ended)``.
+
+    ``open_ended`` keeps a variadic action's next option-looking token under inspection.
+    """
+    nargs = action.nargs
+    if nargs is None:
+        return 1, False
+    if isinstance(nargs, int):
+        return nargs, False
+    if nargs == "?":
+        return (0 if following is None or _option_name(following) is not None else 1), False
+    return 0, True
 
 
 def masked_text(text: str) -> str:

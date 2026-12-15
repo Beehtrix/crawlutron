@@ -5,10 +5,10 @@ A bare token crawls only when it parses as one; ambiguity is refused, never gues
 
 from __future__ import annotations
 
-from difflib import get_close_matches
 from urllib.parse import ParseResult, urlparse
 
 from crawlutron.console import masked_text
+from crawlutron.vocabulary.refusal import nearest_names
 
 __all__ = [
     "SUBCOMMANDS",
@@ -115,9 +115,12 @@ def _has_host_tld_shape(host: str) -> bool:
 
 
 def closest_command(token: str) -> str | None:
-    """The known subcommand nearest ``token``, or None when none is close."""
-    matches = get_close_matches(token.lower(), SUBCOMMANDS, n=1, cutoff=0.6)
-    return matches[0] if matches else None
+    """The one known subcommand this token could mean, or None when it is a guess.
+
+    Ask the same door every flag refusal asks, so ``crawlutron u`` is refused here too.
+    """
+    matches = nearest_names(token, SUBCOMMANDS)
+    return matches[0] if len(matches) == 1 else None
 
 
 def usage_error(token: str) -> str:

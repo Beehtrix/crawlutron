@@ -16,7 +16,7 @@ from crawlutron.models.json_value import JsonValue
 from crawlutron.models.request_keys import validation_details
 from crawlutron.service.error_rendering import ErrorDoor, render_error
 from crawlutron.service.errors import VALIDATION_ERROR_MESSAGE, validation_refusal
-from crawlutron.vocabulary.refusal import nearest_names
+from crawlutron.vocabulary.refusal import CLOSE_ENOUGH, nearest_names
 from tests._app_factory import service_app
 from tests.mcp._tool_calls import direct_error_text
 
@@ -39,6 +39,14 @@ def _refusal_error(response: httpx.Response) -> dict[str, JsonValue]:
     first = errors[0]
     assert isinstance(first, dict)
     return first
+
+
+def _envelope(response: httpx.Response) -> dict[str, JsonValue]:
+    """The 422 wire envelope every refusal keeps: exactly code, message and details."""
+    assert response.status_code == 422, response.text
+    envelope = response.json()
+    assert set(envelope) == {"code", "message", "details"}, envelope
+    return envelope
 
 
 def _nested(payload: dict[str, JsonValue], *path: str) -> JsonValue:
@@ -127,12 +135,57 @@ async def test_the_envelope_carries_no_pydantic_internals_and_no_echoed_value():
     """Kills a leak: the wire keeps loc/msg (+ hint/accepted), never type/input/ctx or the body."""
     secret = "https://user:s3cret@example.com/x"
     response = await _post_crawl({"url": _CRAWL, "urll": secret})
-    assert response.status_code == 422
-    body = response.json()
-    assert set(body) == {"code", "message", "details"}
+    _envelope(response)
     error = _refusal_error(response)
     assert set(error) == {"loc", "msg", "hint", "accepted"}, error
     assert "s3cret" not in response.text and "user:" not in response.text
+
+
+async def test_a_mistyped_field_inside_the_validators_map_gets_its_member_key_set():
+    """Kills stopping at a mapping key: ``if_none_matc`` is answered by FetchValidators."""
+    body: dict[str, object] = {"url": _CRAWL, "validators": {_CRAWL: {"if_none_matc": '"abc"'}}}
+    response = await _post_crawl(body)
+    assert response.status_code == 422
+    error = _refusal_error(response)
+    assert error["loc"] == ["body", "validators", _CRAWL, "if_none_matc"], error
+    assert error["hint"] == "if_none_match", error
+    accepted = error["accepted"]
+    assert isinstance(accepted, list) and "if_modified_since" in accepted, error
+    assert "did you mean 'if_none_match'" in response.json()["message"], response.json()["message"]
+
+
+async def test_a_mistyped_field_inside_the_credentials_map_gets_its_member_key_set():
+    """Kills stopping at a mapping key: ``tokn`` is answered by Credential's own keys."""
+    body: dict[str, object] = {
+        "url": _CRAWL,
+        "policy": {"credentials": {"https://example.com": {"kind": "bearer", "tokn": "x"}}},
+    }
+    response = await _post_crawl(body)
+    assert response.status_code == 422
+    error = _refusal_error(response)
+    assert error["hint"] == "token", error
+    accepted = error["accepted"]
+    assert isinstance(accepted, list) and "kind" in accepted, error
+
+
+async def test_a_mapping_key_credential_never_rides_the_refusal():
+    """Kills echoing the map key: the credential in ``validators``' key is masked by the
+    renderer, not re-implemented here."""
+    secret_key = "https://user:s3cret@example.com/"
+    body: dict[str, object] = {"url": _CRAWL, "validators": {secret_key: {"if_none_matc": '"abc"'}}}
+    response = await _post_crawl(body)
+    assert response.status_code == 422
+    assert "s3cret" not in response.text and "user:" not in response.text, response.text
+    assert _refusal_error(response)["hint"] == "if_none_match", response.text
+
+
+async def test_a_non_key_refusal_keeps_the_envelope_shape():
+    """Quiet row: a bad value keeps 422 with code/details/message and loc+msg entries."""
+    response = await _post_crawl({"url": _CRAWL, "changed_since": "not-a-number"})
+    envelope = _envelope(response)
+    assert envelope["code"] == "validation_error", envelope
+    entry = _refusal_error(response)
+    assert set(entry) == {"loc", "msg"}, entry
 
 
 async def test_the_mcp_door_inherits_the_same_remedy():
@@ -155,11 +208,23 @@ _VOCABULARY = ("url", "urls", "policy", "output_format")
         ("max_pagess", ("max_pages", "max_page"), ["max_pages", "max_page"]),
         ("max_pagess", ("max_pages", "max_depth"), ["max_pages"]),
         ("maxDepth", ("max_depth", "max_pages"), ["max_depth"]),
+        ("--na-robots", ("--no-robots", "--robots"), ["--no-robots", "--robots"]),
     ],
 )
 def test_the_similarity_door_answers_the_nearest_name_or_nothing(typed, vocabulary, expected):
     """Kills a threshold that always answers and a tie broken by declaration order."""
     assert nearest_names(typed, vocabulary) == expected
+
+
+def test_the_similarity_floor_is_pinned_in_both_directions():
+    """Kills a decorative cutoff: ``serv`` (0.727) stays quiet and the floor is 0.75.
+
+    Lowering the floor to 0.5 offers ``service`` for ``serv``; raising it above 0.75
+    stops ``--prot`` from resolving to ``--port``. Neither is a wording improvement.
+    """
+    assert CLOSE_ENOUGH == 0.75, CLOSE_ENOUGH
+    assert nearest_names("serv", ("service",)) == []
+    assert nearest_names("--prot", ("--port",)) == ["--port"]
 
 
 def test_the_one_home_of_the_similarity_door_is_this_module():

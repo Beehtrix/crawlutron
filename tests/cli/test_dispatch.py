@@ -11,9 +11,10 @@ import json
 import httpx
 import pytest
 
+from crawlutron.vocabulary.refusal import nearest_names
 from crawlutron_cli.__main__ import EXIT_SUCCESS, EXIT_USAGE, main
 from crawlutron_cli.client import CrawlClient
-from crawlutron_cli.dispatch import crawl_url
+from crawlutron_cli.dispatch import SUBCOMMANDS, closest_command, crawl_url
 
 URL = "https://example.com/page"
 
@@ -118,6 +119,17 @@ def test_near_neighbor_names_the_closest_command(monkeypatch, capsys):
     assert code == EXIT_USAGE
     assert requests == []
     assert "did you mean 'up'" in stderr, stderr
+
+
+def test_the_subcommand_door_answers_the_same_spelling_as_the_flag_door(monkeypatch, capsys):
+    """Kills the second dialect: ``crawlutron u`` is no nearer ``up`` than ``--u`` is, so
+    the command door refuses it exactly as the shared similarity door does."""
+    assert nearest_names("u", SUBCOMMANDS) == []
+    assert closest_command("u") is None
+    code, stderr, requests = _refused(["u"], monkeypatch, capsys)
+    assert code == EXIT_USAGE
+    assert requests == [], "a non-URL token must never reach the service"
+    assert "did you mean" not in stderr, stderr
 
 
 def test_host_tld_requires_a_real_tld_not_a_single_label(monkeypatch, capsys):
