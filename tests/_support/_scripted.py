@@ -4,6 +4,9 @@ A scripted door exits with a code, names its cause on one stream, and leaves the
 empty; a traceback is a crash, never a refusal.
 """
 
+# ``tests/cli/_up_harness.py`` drives ``crawlutron up`` in process against scripted doubles;
+# it has no exit-code/stderr/stdout contract, so this envelope complements it, never replaces it.
+
 from __future__ import annotations
 
 import os
