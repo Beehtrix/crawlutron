@@ -132,6 +132,24 @@ def test_the_subcommand_door_answers_the_same_spelling_as_the_flag_door(monkeypa
     assert "did you mean" not in stderr, stderr
 
 
+@pytest.mark.parametrize(
+    ("token", "expected"),
+    [("serv", "service"), ("ser", "service"), ("craw", "crawl"), ("u", None), ("p", None)],
+)
+def test_a_unique_prefix_names_its_command_and_a_single_letter_stays_quiet(token, expected):
+    """Kills the lost ``serv`` hint and the invented one-letter neighbour: two characters of
+    an unambiguous prefix are the command, one letter is a guess."""
+    assert closest_command(token) == expected
+
+
+def test_a_prefix_near_miss_is_answered_with_the_command_it_means(monkeypatch, capsys):
+    """The printed line carries the way back for ``crawlutron serv``, the shape that lost it."""
+    code, stderr, requests = _refused(["serv"], monkeypatch, capsys)
+    assert code == EXIT_USAGE
+    assert requests == [], "a non-URL token must never reach the service"
+    assert "did you mean 'service'?" in stderr, stderr
+
+
 def test_host_tld_requires_a_real_tld_not_a_single_label(monkeypatch, capsys):
     """`crawlutron keys` (single label, no TLD shape) stays a usage error."""
     code, _stderr, requests = _refused(["keys"], monkeypatch, capsys)

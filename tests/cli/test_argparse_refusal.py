@@ -6,6 +6,7 @@ argparse's grammar: a row asserting the 11-line block would freeze the defect.
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 
@@ -286,3 +287,75 @@ def test_a_door_with_an_unknown_argument_offers_no_fabricated_example(capsys):
     err = capsys.readouterr().err
     assert "e.g." not in err, f"an example was fabricated for an unknown positional: {err}"
     assert "demo --help" in err, err
+
+
+@pytest.mark.parametrize(
+    ("argv", "announced", "sentence"),
+    [
+        (["--ke", "-abc"], None, "argument --key: expected one argument"),
+        (["--ke", "-x"], None, "argument --key: expected one argument"),
+        (["--keey", "-abc"], "'--keey'", "argument --key: expected one argument"),
+        (["--webhoo", "-x"], None, "argument --webhook: expected one argument"),
+        (["--out", "-json"], None, "argument -o/--output: expected one argument"),
+    ],
+)
+def test_an_abbreviated_or_corrected_option_still_owns_the_value_beside_it(capsys, argv, announced, sentence):
+    """Kills value tracking that runs only where the spelling is already known: an
+    abbreviation and a correction both resolve an action, so both own their value (#2304)."""
+    code, err = _refusal(capsys, [_CRAWL_URL, *argv])
+    lines = err.splitlines()
+    assert code == EXIT_USAGE
+    assert sentence in err, err
+    refusal = f"crawlutron: error: {sentence}"
+    assert lines[0] == (f"crawlutron: assuming {announced} means '--key'" if announced else refusal), err
+    if announced:
+        assert lines[1] == refusal, f"the value was answered before the assumption: {err}"
+    assert "is not an option" not in err, f"the value was blamed for its own spelling: {err}"
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [(["--max-pa=3"], 3), (["--max-pa", "2"], 2), (["--max-pages=4"], 4)],
+)
+def test_an_abbreviation_keeps_the_value_it_was_given(capsys, argv, expected):
+    """Kills an owed count on an attached value: the prefix arm resolves the action, and
+    ``--max-pa=3`` already carries what ``--max-pa 2`` is still waiting for."""
+    parser = console_parser(
+        "demo", (Flag("--max-pages", value_type=int), Flag("--max-retries", value_type=int))
+    )
+    assert parser.parse_args(argv).max_pages == expected, argv
+    assert capsys.readouterr().err == ""
+
+
+def test_an_abbreviation_carrying_its_value_leaves_the_next_flag_its_remedy(capsys):
+    """Kills a swallowed token on the prefix arm: ``--max-pa=3`` owes nothing, so the typo
+    after it learns the flag it meant instead of being eaten as a value."""
+    parser = console_parser(
+        "demo", (Flag("--max-pages", value_type=int), Flag("--max-retries", value_type=int))
+    )
+    parsed = parser.parse_args(["--max-pa=3", "--max-retrise", "4"])
+    assert parsed.max_pages == 3 and parsed.max_retries == 4, parsed
+    assert "assuming '--max-retrise' means '--max-retries'" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("nargs", ["*", "+"])
+def test_every_tracked_variadic_stops_at_the_next_option(capsys, nargs):
+    """Quiet arm of the same rule: ``*`` and ``+`` both end at an option, so the flag
+    beside one of them is still corrected rather than eaten as a value."""
+    parser = SafeArgumentParser(prog="demo")
+    parser.add_argument("--take", nargs=nargs)
+    parser.add_argument("--pretty", action="store_true")
+    parsed = parser.parse_args(["--take", "x", "--prety"])
+    assert parsed.take == ["x"] and parsed.pretty is True, parsed
+    assert "'--pretty'" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("nargs", [argparse.REMAINDER, argparse.PARSER])
+def test_an_arity_the_door_cannot_track_is_refused_rather_than_guessed(nargs):
+    """Kills the variadic fallback: REMAINDER and PARSER consume options too, so an
+    unbounded run is a defect in the door, named with its arity, never a wrong count."""
+    parser = SafeArgumentParser(prog="demo")
+    parser.add_argument("--take", nargs=nargs)
+    with pytest.raises(NotImplementedError) as raised:
+        parser.parse_args(["--take", "x"])
+    assert f"nargs {nargs!r}" in str(raised.value), str(raised.value)

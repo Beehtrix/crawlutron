@@ -115,32 +115,42 @@ class SafeArgumentParser(argparse.ArgumentParser):
                 owed = 0 if open_ended else owed - 1
                 index += 1
                 continue
-            name = _option_name(argument)
-            if name is None or name in known:
-                resolved.append(argument)
-                action = actions.get(name) if name is not None else None
-                if action is not None and _consumes_value(action) and not _carries_value(argument):
-                    following = argv[index + 1] if index + 1 < len(argv) else None
-                    owed, open_ended = _pending_values(action, following)
-                index += 1
-                continue
-            shown = argument.split("=", 1)[0]
-            if name.startswith("--"):
-                prefixes = [option for option in accepted if option.startswith(name)]
-                if len(prefixes) == 1:
-                    resolved.append(argument)
-                    index += 1
-                    continue
-                if prefixes:
-                    self._refuse_option(shown, prefixes, accepted)
-            candidates = nearest_names(name, accepted)
-            if len(candidates) == 1:
-                self._print_message(f"{self.prog}: assuming {shown!r} means {candidates[0]!r}\n", sys.stderr)
-                resolved.append(argument.replace(name, candidates[0], 1))
-                index += 1
-                continue
-            self._refuse_option(shown, candidates, accepted)
+            spelled, action = self._resolved(argument, known, accepted, actions)
+            resolved.append(spelled)
+            following = argv[index + 1] if index + 1 < len(argv) else None
+            owed, open_ended = _due_after(spelled, action, following)
+            index += 1
         return resolved
+
+    def _resolved(
+        self,
+        argument: str,
+        known: set[str],
+        accepted: Sequence[str],
+        actions: dict[str, argparse.Action],
+    ) -> tuple[str, argparse.Action | None]:
+        """The token to hand argparse and the action it names, refusing a stranger.
+
+        Every arm -- known, prefixed, corrected -- answers with this same pair, so the
+        value rule downstream is one expression rather than one copy per arm.
+        """
+        name = _option_name(argument)
+        if name is None:
+            return argument, None
+        if name in known:
+            return argument, actions[name]
+        shown = argument.split("=", 1)[0]
+        if name.startswith("--"):
+            prefixes = [option for option in accepted if option.startswith(name)]
+            if len(prefixes) == 1:
+                return argument, actions[prefixes[0]]
+            if prefixes:
+                self._refuse_option(shown, prefixes, accepted)
+        candidates = nearest_names(name, accepted)
+        if len(candidates) == 1:
+            self._print_message(f"{self.prog}: assuming {shown!r} means {candidates[0]!r}\n", sys.stderr)
+            return argument.replace(name, candidates[0], 1), actions[candidates[0]]
+        self._refuse_option(shown, candidates, accepted)
 
     def _refuse_option(self, name: str, candidates: Sequence[str], accepted: Sequence[str]) -> NoReturn:
         """Name the options it could have been, else the accepted set and one working example."""
@@ -209,7 +219,8 @@ def _carries_value(token: str) -> bool:
 def _pending_values(action: argparse.Action, following: str | None) -> tuple[int, bool]:
     """The value tokens still due after this option: ``(count, open_ended)``.
 
-    ``open_ended`` keeps a variadic action's next option-looking token under inspection.
+    Every arity this door tracks is named here; an untracked one consumes an unbounded run
+    of tokens, options included, which no count expresses, so it is refused as a defect.
     """
     nargs = action.nargs
     if nargs is None:
@@ -218,7 +229,23 @@ def _pending_values(action: argparse.Action, following: str | None) -> tuple[int
         return nargs, False
     if nargs == "?":
         return (0 if following is None or _option_name(following) is not None else 1), False
-    return 0, True
+    if nargs in ("*", "+"):
+        return 0, True
+    raise NotImplementedError(
+        f"{action.dest}: nargs {nargs!r} takes an unbounded run of tokens, options included, "
+        "which this door cannot count; declare a fixed count or '*'/'+' instead"
+    )
+
+
+def _due_after(token: str, action: argparse.Action | None, following: str | None) -> tuple[int, bool]:
+    """The value tokens still due after ``token`` resolves to ``action``: ``(count, open)``.
+
+    The one place a resolved token becomes value state: a switch and an attached value owe
+    nothing, and what the action still waits for is counted by the action's own arity.
+    """
+    if action is None or not _consumes_value(action) or _carries_value(token):
+        return 0, False
+    return _pending_values(action, following)
 
 
 def masked_text(text: str) -> str:

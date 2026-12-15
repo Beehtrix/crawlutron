@@ -117,8 +117,13 @@ def _has_host_tld_shape(host: str) -> bool:
 def closest_command(token: str) -> str | None:
     """The one known subcommand this token could mean, or None when it is a guess.
 
-    Ask the same door every flag refusal asks, so ``crawlutron u`` is refused here too.
+    A prefix of two or more characters is read as the command it spells, exactly as
+    argparse reads one; anything else asks the shared similarity door, so ``u`` stays quiet.
     """
+    if len(token) >= 2:
+        prefixed = [command for command in SUBCOMMANDS if command.startswith(token)]
+        if len(prefixed) == 1:
+            return prefixed[0]
     matches = nearest_names(token, SUBCOMMANDS)
     return matches[0] if len(matches) == 1 else None
 
