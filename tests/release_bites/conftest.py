@@ -22,9 +22,7 @@ if str(_SCRIPTS_DIR) not in sys.path:
 REPO_ROOT = _SCRIPTS_DIR.parent
 
 #: Every pin bite pins one step in this job; the gate reports the line it lands on.
-_WORKFLOW_BODY = (
-    "name: pv\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: {line}\n"
-)
+_WORKFLOW_BODY = "name: pv\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      {line}\n"
 
 
 def _pin_modules() -> tuple[str, ...]:
@@ -89,9 +87,14 @@ def pin_tree(tmp_path: Path) -> PinTree:
     return PinTree(root)
 
 
+def render_pin_bite_workflow(pin_line: str) -> str:
+    """The pin-bite workflow body with one complete pin step line."""
+    return _WORKFLOW_BODY.format(line=pin_line)
+
+
 def assert_pin_refusal(pin_tree: PinTree, workflow: str, pin_line: str, expected: str) -> None:
     """Pin ``workflow`` with one bad ``pin_line`` and require the gate's sole diagnostic line."""
-    pin_tree.add_workflow(workflow, _WORKFLOW_BODY.format(line=pin_line))
+    pin_tree.add_workflow(workflow, render_pin_bite_workflow(pin_line))
     assert_refusal(
         pin_tree.check(),
         exit_code=1,

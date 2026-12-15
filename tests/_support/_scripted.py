@@ -1,7 +1,6 @@
-"""One refusal envelope for every CLI-shaped entrypoint a test drives.
-
-A scripted door exits with a code, names its cause on one stream, and leaves the other
-empty; a traceback is a crash, never a refusal.
+"""One refusal envelope for every CLI-shaped entrypoint a test drives: exit code, cause, clean stream.
+A scripted door must never crash: a traceback is a crash, and a clean run leaves stderr empty.
+``tests/_image_contract.run_script:96`` is a second success door (exit 0 plus parsed outputs), not a refusal.
 """
 
 # ``tests/cli/_up_harness.py`` drives ``crawlutron up`` in process against scripted doubles;

@@ -19,6 +19,7 @@ import yaml
 from scripts import battery_lock
 from scripts.walk_primitives import read_file_text
 from tests._subprocess_helpers import run_cmd
+from tests._support._scripted import assert_success
 from tests.chokepoint_paths import REPO_ROOT
 from tests.ci._egress_crawl import (
     CrawlArtifact,
@@ -415,7 +416,7 @@ def test_loopback_only_published_port(egress_stack) -> None:
     project_name = egress_stack
     app_container = _get_container_name(project_name, "crawlutron")
     app_ports = run_cmd(["docker", "inspect", app_container, "--format", "{{json .NetworkSettings.Ports}}"])
-    assert app_ports.returncode == 0
+    assert_success(app_ports)
     published = json.loads(app_ports.stdout.strip())
     assert all(value is None for value in published.values()), (
         f"The app must not publish ports; got: {published}"
