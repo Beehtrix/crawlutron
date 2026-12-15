@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from tests._support._scripted import assert_env_refusal
 from tests.chokepoint_paths import REPO_ROOT
 from tests.chokepoint_walks import discovered_files
 from tests.release._fake_run import FakeRun
@@ -38,9 +39,7 @@ class TestImage:
 
     def test_missing_repository_owner_is_error(self) -> None:
         """Missing GITHUB_REPOSITORY_OWNER -> exit 2."""
-        result = _run_script({"NATIVE_VERSION": "0.5.2"})
-        assert result.returncode == 2
-        assert "GITHUB_REPOSITORY_OWNER environment variable is required" in result.stderr
+        assert_env_refusal(_run_script({"NATIVE_VERSION": "0.5.2"}), "GITHUB_REPOSITORY_OWNER")
 
     def test_missing_github_actor_token_is_error(self) -> None:
         """Missing GITHUB_ACTOR or GITHUB_TOKEN -> exit 2."""
@@ -52,8 +51,7 @@ class TestImage:
                 "DOCKERHUB_TOKEN": "hub-token",
             }
         )
-        assert result.returncode == 2
-        assert "GITHUB_ACTOR environment variable is required" in result.stderr
+        assert_env_refusal(result, "GITHUB_ACTOR")
 
     def test_missing_docker_hub_credentials_is_error(self) -> None:
         """A release that cannot authenticate to Docker Hub exits 2, never half-publishes."""
@@ -65,8 +63,7 @@ class TestImage:
                 "GITHUB_TOKEN": "gh-token",
             },
         )
-        assert result.returncode == 2
-        assert "DOCKERHUB_USERNAME environment variable is required" in result.stderr
+        assert_env_refusal(result, "DOCKERHUB_USERNAME")
 
     def test_ambient_pull_request_event_does_not_reach_the_script(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path

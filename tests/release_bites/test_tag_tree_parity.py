@@ -6,6 +6,7 @@ from pathlib import Path
 
 from scripts.release._common import _run
 from tests._release_git import git_env
+from tests._support._scripted import assert_refusal
 from tests.chokepoint_paths import REPO_ROOT
 from tests.release._test_base import _run_script
 
@@ -40,6 +41,5 @@ def test_tag_pointing_at_another_commit_refuses_the_roster(scripts_tree: Path, t
         cwd=root,
     )
 
-    assert result.returncode == 4, result.stdout + result.stderr
-    assert EXPECTED_REFUSAL in result.stderr
+    assert_refusal(result, exit_code=4, says=EXPECTED_REFUSAL)
     assert not output.exists()

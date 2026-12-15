@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from tests._release_git import git_env
+from tests._support._scripted import assert_refusal
 from tests.chokepoint_paths import REPO_ROOT
 
 _SCRIPTS_DIR = REPO_ROOT / "scripts"
@@ -19,6 +20,11 @@ if str(_SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(_SCRIPTS_DIR))
 
 REPO_ROOT = _SCRIPTS_DIR.parent
+
+#: Every pin bite pins one step in this job; the gate reports the line it lands on.
+_WORKFLOW_BODY = (
+    "name: pv\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: {line}\n"
+)
 
 
 def _pin_modules() -> tuple[str, ...]:
@@ -81,6 +87,17 @@ def pin_tree(tmp_path: Path) -> PinTree:
         if source.is_dir():
             shutil.copytree(source, root / ".github" / surface, ignore=shutil.ignore_patterns("__pycache__"))
     return PinTree(root)
+
+
+def assert_pin_refusal(pin_tree: PinTree, workflow: str, pin_line: str, expected: str) -> None:
+    """Pin ``workflow`` with one bad ``pin_line`` and require the gate's sole diagnostic line."""
+    pin_tree.add_workflow(workflow, _WORKFLOW_BODY.format(line=pin_line))
+    assert_refusal(
+        pin_tree.check(),
+        exit_code=1,
+        stream="stdout",
+        lines=(f".github/workflows/{workflow}:7: {expected}",),
+    )
 
 
 @pytest.fixture

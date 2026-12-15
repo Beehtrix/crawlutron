@@ -6,7 +6,7 @@ diagnostic, naming the file and line that carries it.
 
 from __future__ import annotations
 
-from tests.release_bites.conftest import PinTree
+from tests.release_bites.conftest import PinTree, assert_pin_refusal
 
 WORKFLOW_NAME = "pvtest_invalid_key.yml"
 DEPENDENCY = "actions/checkout"
@@ -15,13 +15,9 @@ DEPENDENCY = "actions/checkout"
 def test_invalid_workflow_key_refusal_message(pin_tree: PinTree):
     """pin_verify check names the bad pin as its sole error."""
     _, version = pin_tree.pin(DEPENDENCY)
-    pin_tree.add_workflow(
+    assert_pin_refusal(
+        pin_tree,
         WORKFLOW_NAME,
-        "name: pv\non: push\njobs:\n  j:\n    runs-on: ubuntu-latest\n"
-        f"    steps:\n      - uses: {DEPENDENCY}@not-a-sha  # v{version}\n",
+        f"      - uses: {DEPENDENCY}@not-a-sha  # v{version}",
+        f"{DEPENDENCY} pin 'not-a-sha' is not a commit SHA",
     )
-    result = pin_tree.check()
-    assert result.returncode == 1, result.stdout + result.stderr
-    assert result.stdout.splitlines() == [
-        f".github/workflows/{WORKFLOW_NAME}:7: {DEPENDENCY} pin 'not-a-sha' is not a commit SHA"
-    ]

@@ -13,6 +13,7 @@ import scripts.git_files as git_files
 from scripts.executables import GIT, require_executable
 from tests._release_git import git_env
 from tests._subprocess_helpers import run_cmd
+from tests._support._scripted import assert_refusal, assert_success
 from tests.chokepoint_paths import REPO_ROOT
 
 SERVICE_ROOT = REPO_ROOT
@@ -55,32 +56,30 @@ def _run(message: str, tmp_path: Path) -> subprocess.CompletedProcess[str]:
 
 def test_an_uncited_message_fails_naming_the_file(tmp_path):
     completed = _run(UNCITED, tmp_path)
-    assert completed.returncode != 0
-    assert "COMMIT_EDITMSG" in completed.stderr
+    assert_refusal(completed, says="COMMIT_EDITMSG")
     assert "Closes #<number>" in completed.stderr
 
 
 def test_a_cited_conventional_message_passes(tmp_path):
-    completed = _run(CONVENTIONAL_CITED, tmp_path)
-    assert completed.returncode == 0, completed.stderr
+    assert_success(_run(CONVENTIONAL_CITED, tmp_path))
 
 
 def test_a_non_conventional_subject_fails_naming_the_format_law(tmp_path):
     completed = _run(NOT_CONVENTIONAL, tmp_path)
-    assert completed.returncode != 0
+    assert_refusal(completed)
     assert "commit-format law" in completed.stderr.lower()
     assert "citation law" not in completed.stderr.lower()
 
 
 def test_an_unknown_commit_type_fails_naming_the_format_law(tmp_path):
     completed = _run(BAD_TYPE, tmp_path)
-    assert completed.returncode != 0
+    assert_refusal(completed)
     assert "commit-format law" in completed.stderr.lower()
 
 
 def test_an_uncited_message_names_the_citation_law_first(tmp_path):
     completed = _run(UNCITED, tmp_path)
-    assert completed.returncode != 0
+    assert_refusal(completed)
     assert "citation law" in completed.stderr.lower()
 
 

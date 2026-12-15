@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from tests._support._scripted import assert_env_refusal
 from tests.release._script_loader import load_script
 from tests.release._test_base import _make_script_runner
 from utils.paths import file_bytes
@@ -26,16 +27,12 @@ def _dist(tmp_path: Path) -> Path:
 
 def test_missing_tag_is_error() -> None:
     """Missing TAG → exit 2."""
-    result = _run_script({"GH_TOKEN": "dummy"})
-    assert result.returncode == 2
-    assert "TAG environment variable is required" in result.stderr
+    assert_env_refusal(_run_script({"GH_TOKEN": "dummy"}), "TAG")
 
 
 def test_missing_gh_token_is_error() -> None:
     """Missing GH_TOKEN → exit 2."""
-    result = _run_script({"TAG": "crawlutron-v0.5.2"})
-    assert result.returncode == 2
-    assert "GH_TOKEN environment variable is required" in result.stderr
+    assert_env_refusal(_run_script({"TAG": "crawlutron-v0.5.2"}), "GH_TOKEN")
 
 
 def test_missing_dist_dir_is_exit_3(

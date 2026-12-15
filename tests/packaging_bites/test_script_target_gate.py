@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 import scripts.check_packaging as check_packaging
+from tests._support._scripted import assert_refusal, assert_success
 from tests.chokepoint_paths import REPO_ROOT
 
 METADATA = "Metadata-Version: 2.1\nName: {name}\nVersion: 0.1\n"
@@ -67,8 +68,9 @@ def test_a_declared_script_that_cannot_import_is_refused_by_name(
     """A console script whose module or attribute is absent is refused, naming the declaration."""
     _write_wheel(gate_tree / "dist", name, f"[console_scripts]\nbroken-script = {target}\n", modules)
     result = _run_gate(gate_tree)
-    assert result.returncode == 1, result.stdout + result.stderr
-    assert "pyproject.toml [project.scripts] broken-script" in result.stdout
+    assert_refusal(
+        result, exit_code=1, stream="stdout", says="pyproject.toml [project.scripts] broken-script"
+    )
     assert target in result.stdout
 
 
@@ -80,17 +82,13 @@ def test_a_declared_script_that_imports_is_accepted(gate_tree: Path) -> None:
         "[console_scripts]\nprobe-script = probe_pkg:main\n",
         {"probe_pkg/__init__.py": "def main(): pass\n"},
     )
-    result = _run_gate(gate_tree)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "probe-script: ok" in result.stdout
+    assert_success(_run_gate(gate_tree), says="probe-script: ok")
 
 
 def test_a_wheel_without_code_or_scripts_stays_a_meta_package(gate_tree: Path) -> None:
     """A wheel declaring neither modules nor scripts remains the honest meta-package case."""
     _write_wheel(gate_tree / "dist", "empty_probe", "", {})
-    result = _run_gate(gate_tree)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "meta-package" in result.stdout
+    assert_success(_run_gate(gate_tree), says="meta-package")
 
 
 def test_a_stale_probe_directory_is_rebuilt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
