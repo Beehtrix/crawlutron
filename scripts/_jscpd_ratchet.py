@@ -15,8 +15,8 @@ from scripts.walk_primitives import read_file_text
 RATCHET_PATH = Path(__file__).with_name("_jscpd_ratchet.json")
 
 #: The most clones the ledger may ever declare: 974 at #2302, 941 after earlier
-#: deduplication, 932 once the envelope arc retired nine stale rows; nothing raises it.
-RATCHET_CEILING = 932
+#: deduplication, 929 once the envelope arc retired three more stale rows; nothing raises it.
+RATCHET_CEILING = 929
 
 
 def _digest(fragment: str) -> str:

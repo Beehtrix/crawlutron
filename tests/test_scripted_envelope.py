@@ -81,11 +81,29 @@ def test_a_clean_run_carries_its_payload_and_nothing_on_stderr() -> None:
     assert_success(_success(), says="request_id")
 
 
+def test_a_clean_run_that_wrote_to_stderr_is_refused() -> None:
+    """Mutant: dropping the empty-stderr arm from assert_success accepts warnings."""
+    with pytest.raises(AssertionError, match="a clean run wrote to stderr"):
+        assert_success(ScriptedResult(0, "ok\n", "warning\n"))
+
+
+def test_a_clean_run_missing_its_payload_marker_is_refused() -> None:
+    """Mutant: dropping the marker arm from assert_success accepts any stdout."""
+    with pytest.raises(AssertionError, match="the payload does not name"):
+        assert_success(ScriptedResult(0, "ok\n", ""), says="missing-marker")
+
+
 def test_an_unset_variable_refusal_names_the_variable() -> None:
     """``assert_env_refusal`` pins the release doors' shared exit-2 convention."""
     assert_env_refusal(_refusal(says="ERROR: TAG environment variable is required"), "TAG")
     with pytest.raises(AssertionError, match="does not name"):
         assert_env_refusal(ScriptedResult(2, "", "ERROR: something else\n"), "TAG")
+
+
+def test_an_env_refusal_with_exit_one_is_refused() -> None:
+    """Mutant: dropping exit_code=2 from assert_env_refusal accepts any nonzero exit."""
+    with pytest.raises(AssertionError, match="expected exit 2, got 1"):
+        assert_env_refusal(ScriptedResult(1, "", "ERROR: TAG environment variable is required\n"), "TAG")
 
 
 def test_the_door_replaces_the_environment_when_asked() -> None:

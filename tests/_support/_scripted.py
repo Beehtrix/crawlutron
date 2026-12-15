@@ -13,7 +13,7 @@ import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Protocol
 
 from tests.chokepoint_paths import REPO_ROOT
 
@@ -22,6 +22,14 @@ SCRIPTED_TIMEOUT = 30
 
 Stream = Literal["stdout", "stderr"]
 _EXIT_SUCCESS = 0
+
+
+class _CompletedLike(Protocol):
+    """A subprocess-shaped run: its exit code and both streams."""
+
+    returncode: int
+    stdout: str
+    stderr: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,21 +102,21 @@ def scripted_module(
     return scripted_run([str(python or sys.executable), "-m", module, *args], door)
 
 
-def as_result(result: ScriptedResult | subprocess.CompletedProcess[str]) -> ScriptedResult:
+def as_result(result: ScriptedResult | _CompletedLike) -> ScriptedResult:
     """Normalise a ``CompletedProcess`` from an existing runner into the envelope's shape."""
     if isinstance(result, ScriptedResult):
         return result
     return ScriptedResult(result.returncode, result.stdout or "", result.stderr or "")
 
 
-def assert_no_traceback(result: ScriptedResult | subprocess.CompletedProcess[str]) -> None:
+def assert_no_traceback(result: ScriptedResult | _CompletedLike) -> None:
     """A refusal is a report; a traceback on stderr means the door crashed instead."""
     transcript = as_result(result)
     assert "Traceback" not in transcript.stderr, f"the door crashed instead of refusing:\n{transcript.stderr}"
 
 
 def assert_refusal(
-    result: ScriptedResult | subprocess.CompletedProcess[str],
+    result: ScriptedResult | _CompletedLike,
     *,
     says: str | None = None,
     exit_code: int | None = None,
@@ -142,13 +150,13 @@ def assert_refusal(
     assert_no_traceback(transcript)
 
 
-def assert_env_refusal(result: ScriptedResult | subprocess.CompletedProcess[str], variable: str) -> None:
+def assert_env_refusal(result: ScriptedResult | _CompletedLike, variable: str) -> None:
     """A release door refusing because ``variable`` is unset: exit 2, naming the variable."""
     assert_refusal(result, exit_code=2, says=f"{variable} environment variable is required")
 
 
 def assert_success(
-    result: ScriptedResult | subprocess.CompletedProcess[str],
+    result: ScriptedResult | _CompletedLike,
     *,
     says: str | None = None,
     stream: Stream = "stdout",

@@ -149,7 +149,7 @@ def _host_port_for(project_name: str, service_name: str) -> int:
     """Read the loopback host port published by a service's container."""
     container = _get_container_name(project_name, service_name)
     result = run_cmd(["docker", "inspect", container, "--format", "{{json .NetworkSettings.Ports}}"])
-    assert result.returncode == 0, f"Failed to inspect {service_name}: {result.stderr}"
+    assert_success(result)
     ports = json.loads(result.stdout.strip())
     bindings = ports.get(INGRESS_SERVICE_PORT)
     assert bindings and len(bindings) == 1, f"Expected one {INGRESS_SERVICE_PORT} binding, got: {ports}"
@@ -289,13 +289,13 @@ def egress_stack():
         print("Building egress test images...")
         build_cmd = ["build", "crawlutron", "egress-proxy", "api-ingress"]
         build_result = _docker_compose(project_name, build_cmd, capture=False, env=env)
-        assert build_result.returncode == 0, "Failed to build images"
+        assert_success(build_result)
 
         # Bring up the stack with --pull missing on the up command only: the app images
         # are local builds, while the pinned origin fixture image may need fetching.
         print(f"Bringing up egress topology stack (setup window {setup_seconds:.0f}s)...")
         up_result = _docker_compose(project_name, ["up", "-d", "--pull", "missing"], capture=False, env=env)
-        assert up_result.returncode == 0, "Failed to bring up stack"
+        assert_success(up_result)
 
         # One derived deadline for the whole stack, so a slow service exhausts it once.
         setup_deadline = time.monotonic() + setup_seconds
@@ -332,7 +332,7 @@ def crawled_origin(egress_stack) -> CrawlArtifact:
 
     # Submit crawl job via production API
     result = crawl_via_api(host_port, "http://origin:80/")
-    assert result.returncode == 0, f"Crawl API call failed: {result.stderr}"
+    assert_success(result)
 
     try:
         response_data = json.loads(result.stdout.strip())
@@ -430,7 +430,7 @@ def test_host_loopback_health_via_ingress(egress_stack) -> None:
     """A real host loopback GET reaches the internal app through the relay."""
     host_port = _host_port_for(egress_stack, "api-ingress")
     result = http_request(host_port, "/health")
-    assert result.returncode == 0, f"Host loopback /health failed: {result.stderr}"
+    assert_success(result)
     payload = json.loads(result.stdout)
     assert payload.get("status") == "ok", f"Unexpected /health payload: {payload}"
     print(f"Host loopback health via ingress OK on 127.0.0.1:{host_port}")
@@ -443,8 +443,16 @@ def test_compose_config_parses(egress_stack) -> None:
     # Use the base argv (without --pull) and verify config parses
     base_argv = _docker_compose_base_argv(project_name)
     result = run_cmd(base_argv + ["config", "--quiet"])
-    assert result.returncode == 0, f"Compose config failed: {result.stderr}"
+    assert_success(result)
     print("Compose config parses successfully")
+
+
+def _network_is_internal(project_name: str, network: str) -> bool:
+    """Whether Docker reports the named project network as internal-only."""
+    net_name = f"{project_name}_{network}"
+    result = run_cmd(["docker", "network", "inspect", net_name, "--format", "{{.Internal}}"])
+    assert_success(result)
+    return result.stdout.strip() == "true"
 
 
 @pytest.mark.slow
@@ -461,7 +469,7 @@ def test_network_topology(egress_stack) -> None:
         container_name = _get_container_name(project_name, name)
         fmt = "{{json .NetworkSettings.Networks}}"
         result = run_cmd(["docker", "inspect", container_name, "--format", fmt])
-        assert result.returncode == 0, f"Failed to inspect {name}"
+        assert_success(result)
         networks = json.loads(result.stdout.strip())
         actual_networks = sorted(networks.keys())
         assert actual_networks == sorted(qualified), (
@@ -470,22 +478,13 @@ def test_network_topology(egress_stack) -> None:
         print(f"{name}: correctly on networks {actual_networks}")
 
     # Verify internal network is internal-only
-    net_name = f"{project_name}_internal"
-    result = run_cmd(["docker", "network", "inspect", net_name, "--format", "{{.Internal}}"])
-    assert result.returncode == 0
-    assert result.stdout.strip() == "true", "internal network must be internal-only"
+    assert _network_is_internal(project_name, "internal"), "internal network must be internal-only"
     print("internal network correctly marked as internal-only")
 
     # Verify egress network is NOT internal-only
-    net_name = f"{project_name}_egress"
-    result = run_cmd(["docker", "network", "inspect", net_name, "--format", "{{.Internal}}"])
-    assert result.returncode == 0
-    assert result.stdout.strip() == "false", "egress network must allow external access"
+    assert not _network_is_internal(project_name, "egress"), "egress network must allow external access"
     print("egress network correctly allows external access")
 
     # Ingress is an ordinary bridge: only the relay attaches, never the app.
-    net_name = f"{project_name}_ingress"
-    result = run_cmd(["docker", "network", "inspect", net_name, "--format", "{{.Internal}}"])
-    assert result.returncode == 0
-    assert result.stdout.strip() == "false", "ingress network must allocate a host port"
+    assert not _network_is_internal(project_name, "ingress"), "ingress network must allocate a host port"
     print("ingress network correctly allows loopback host port allocation")
