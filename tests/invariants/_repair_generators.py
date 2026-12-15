@@ -37,13 +37,8 @@ def _gate_exemptions_stale(text: str) -> str:
 
 
 def _ssrf_index_stale(text: str) -> str:
-    """A mangled index row: citations stay valid, so only ``--render`` repairs it."""
+    """A mangled index row: the citations resolve, so compare mode must see the index drift."""
     return text.replace("| `classify` |", "| `classifx` |", 1)
-
-
-def _ssrf_index_rejected(text: str) -> str:
-    """A citation of a module that does not exist; compare mode must name the verdict."""
-    return text + "\n`classify` (`no_such_module.py:1`)\n"
 
 
 def _env_knob_stale(text: str) -> str:
@@ -61,8 +56,50 @@ def _labeler_rejected(text: str) -> str:
     return text.replace("- '/(?:", "- '/(?:hand|", 1)
 
 
+def _harness_map_stale(text: str) -> str:
+    """A row the tree no longer holds: the render drops it, compare mode names the drift."""
+    return text + "\n| `_long_gone_doubles` | a module nobody owns |\n"
+
+
+def _harness_map_rejected(text: str) -> str:
+    """A vanished module's row deleted by hand; the render still holds it."""
+    return "\n".join(line for line in text.splitlines() if "`_assertions`" not in line)
+
+
+def _inventory_stale(text: str) -> str:
+    """A hand-typed property row the model has no record of."""
+    return text + "\n| Z1 | a rule the model never declared | `nowhere.py` | none | none | `GATED` |\n"
+
+
+def _inventory_rejected(text: str) -> str:
+    """A changed status cell: the model, not the page, is the owner of that value."""
+    return text.replace("| `UNGATED` |", "| `GATED` |", 1)
+
+
 # Verdicts are pinned literals, never the generators' own constants: reading the text
 # the module prints would compare the artifact against itself and could never red.
+def _module_graph_stale(text: str) -> str:
+    """An edge the live import graph no longer has; the render drops it, compare names it."""
+    return text.replace("```mermaid\n", "```mermaid\n  scripts_gone --> nothing\n", 1)
+
+
+def _module_graph_rejected(text: str) -> str:
+    """A declared import edge deleted by hand; the render still holds it."""
+    lines = [line for line in text.splitlines() if "-->" in line]
+    assert lines, "the diagram's shape changed; re-derive this row"
+    return text.replace(lines[0] + "\n", "", 1)
+
+
+def _ledger_stale(text: str) -> str:
+    """A hand-typed census; the derived one disagrees, so compare mode names the drift."""
+    return text.replace("# 68 tracked markdown documents", "# 1 tracked markdown document")
+
+
+def _ledger_rejected(text: str) -> str:
+    """A row naming a document nobody holds; the derived census cannot agree with it either."""
+    return text + '\n[[document]]\npath = "docs/vanished-in-a-rejected-copy.md"\nstatus = "internal"\n'
+
+
 GENERATORS: tuple[_RepairCase, ...] = (
     _RepairCase(
         "scripts.gen_gate_exemptions",
@@ -76,7 +113,7 @@ GENERATORS: tuple[_RepairCase, ...] = (
         "docs/architecture-ssrf.md",
         "symbol index does not resolve against the live tree",
         _ssrf_index_stale,
-        _ssrf_index_rejected,
+        _ssrf_index_stale,
     ),
     _RepairCase(
         "scripts.env_knob_walk",
@@ -91,6 +128,34 @@ GENERATORS: tuple[_RepairCase, ...] = (
         "differs from the manifest render",
         _labeler_stale,
         _labeler_rejected,
+    ),
+    _RepairCase(
+        "scripts.site.test_harness_map",
+        "docs/test-harness-map.md",
+        "differs from generated live inventory",
+        _harness_map_stale,
+        _harness_map_rejected,
+    ),
+    _RepairCase(
+        "scripts.site.property_inventory",
+        "docs/property-inventory.md",
+        "differs from generated live inventory",
+        _inventory_stale,
+        _inventory_rejected,
+    ),
+    _RepairCase(
+        "scripts.module_graph",
+        "docs/module-graph.md",
+        "differs from generated live inventory",
+        _module_graph_stale,
+        _module_graph_rejected,
+    ),
+    _RepairCase(
+        "scripts.site.placement",
+        "docs/retirement-ledger.toml",
+        "the ledger names a document the tree does not hold",
+        _ledger_stale,
+        _ledger_rejected,
     ),
 )
 
