@@ -81,6 +81,12 @@ def test_a_clean_run_carries_its_payload_and_nothing_on_stderr() -> None:
     assert_success(_success(), says="request_id")
 
 
+def test_a_refusal_never_passes_a_success_assertion() -> None:
+    """Mutant: dropping the exit-zero arm from assert_success accepts a nonzero exit."""
+    with pytest.raises(AssertionError, match="the door refused"):
+        assert_success(ScriptedResult(2, "", ""))
+
+
 def test_a_clean_run_that_wrote_to_stderr_is_refused() -> None:
     """Mutant: dropping the empty-stderr arm from assert_success accepts warnings."""
     with pytest.raises(AssertionError, match="a clean run wrote to stderr"):

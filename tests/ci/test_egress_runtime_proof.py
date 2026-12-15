@@ -447,12 +447,12 @@ def test_compose_config_parses(egress_stack) -> None:
     print("Compose config parses successfully")
 
 
-def _network_is_internal(project_name: str, network: str) -> bool:
-    """Whether Docker reports the named project network as internal-only."""
+def _network_internal_flag(project_name: str, network: str) -> str:
+    """Docker's internal-network flag for the named project network."""
     net_name = f"{project_name}_{network}"
     result = run_cmd(["docker", "network", "inspect", net_name, "--format", "{{.Internal}}"])
     assert_success(result)
-    return result.stdout.strip() == "true"
+    return result.stdout.strip()
 
 
 @pytest.mark.slow
@@ -478,13 +478,19 @@ def test_network_topology(egress_stack) -> None:
         print(f"{name}: correctly on networks {actual_networks}")
 
     # Verify internal network is internal-only
-    assert _network_is_internal(project_name, "internal"), "internal network must be internal-only"
+    assert _network_internal_flag(project_name, "internal") == "true", (
+        "internal network must be internal-only"
+    )
     print("internal network correctly marked as internal-only")
 
     # Verify egress network is NOT internal-only
-    assert not _network_is_internal(project_name, "egress"), "egress network must allow external access"
+    assert _network_internal_flag(project_name, "egress") == "false", (
+        "egress network must allow external access"
+    )
     print("egress network correctly allows external access")
 
     # Ingress is an ordinary bridge: only the relay attaches, never the app.
-    assert not _network_is_internal(project_name, "ingress"), "ingress network must allocate a host port"
+    assert _network_internal_flag(project_name, "ingress") == "false", (
+        "ingress network must allocate a host port"
+    )
     print("ingress network correctly allows loopback host port allocation")
