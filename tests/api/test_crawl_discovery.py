@@ -252,7 +252,8 @@ class TestDiscoveryAndRenderApi:
             "details": {"errors": [{"msg": "bad-url"}]},
         }
         for door in ErrorDoor:
-            rendered = render_error(domain_errors.validation_refusal(error), door)
+            details = domain_errors.validation_details(error)
+            rendered = render_error(domain_errors.validation_refusal(details), door)
             assert rendered.message == VALIDATION_ERROR_MESSAGE
             assert rendered.code == "validation_error"
             assert rendered.details == {"errors": [{"msg": "bad-url"}]}

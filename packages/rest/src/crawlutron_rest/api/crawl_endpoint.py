@@ -30,7 +30,7 @@ from crawlutron.service.crawl_endpoint_cores import (
 )
 from crawlutron.service.crawl_executor import execute_crawl
 from crawlutron.service.effects import EffectBounds, EffectContainer, EffectOutcome
-from crawlutron.service.errors import AuthRefusal, DomainError, validation_refusal
+from crawlutron.service.errors import AuthRefusal, DomainError, validation_details, validation_refusal
 from crawlutron.service.job_lifecycle import start_tracked_task
 from crawlutron.service.main_helpers import crawl_tail, request_gate
 from crawlutron.service.request_identity import IDEMPOTENCY_HEADER, derive_request_id
@@ -90,7 +90,7 @@ async def _crawl_rejection(error: ValueError) -> DomainError:
     than a line a handler can forget once the reject tail stopped being its own.
     """
     await get_metrics().observe_crawl(errors=1)
-    return validation_refusal(error)
+    return validation_refusal(validation_details(error))
 
 
 # The delta loader and the stored-payload reader moved to service.crawl_endpoint_cores

@@ -298,8 +298,8 @@ DECLARED_SURFACE_RATCHET = {
     "packages/core/src/crawlutron/service/crawl_endpoint_cores.py": (4, 4),
     "packages/core/src/crawlutron/service/policy_suggestions.py": (3, 2),
     "packages/core/src/crawlutron/service/watch_sweep.py": (4, 2),
-    # #849: typed refusals + single-homed quota predicate; #1373 adds the stable
-    # quota/validation messages and the one validation_error factory.
+    # #849: typed refusals + the single-homed quota predicate; #1373 adds the stable
+    # messages and the one factory; #2305 adds validation_details to the surface.
     "packages/core/src/crawlutron/service/errors.py": (20, 17),
     # #1374: the one typed renderer shared by REST/MCP/CLI/SDK.
     "packages/core/src/crawlutron/service/error_rendering.py": (5, 2),
@@ -442,4 +442,7 @@ DECLARED_SURFACE_RATCHET = {
     # #1003: the one console door -- the parser builder, the flag dataclass, and the
     # caller-side ladder; #2079/#2080 add the safe parser, the mask and the strip.
     "packages/core/src/crawlutron/console.py": (8, 7),
+    # #2304/#2305: the nearest accepted spelling, one home for both surfaces -- the
+    # similarity door and the cutoff under which no neighbour is guessed.
+    "packages/core/src/crawlutron/vocabulary/refusal.py": (2, 1),
 }

@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import json
 from typing import TYPE_CHECKING, cast
 
 from typing_extensions import TypedDict
 
+from crawlutron_mcp.server import handle_mcp_request
 from tests._async_harnesses import issue_key
 
 if TYPE_CHECKING:
@@ -38,6 +38,7 @@ __all__ = [
     "PROTOCOL",
     "ToolStructured",
     "anonymous_tool_call",
+    "direct_error_text",
     "issue_key",
     "tool_call",
     "tool_error_text",
@@ -74,20 +75,21 @@ def _mcp_headers(*, key: str, tool: str) -> dict[str, str]:
     }
 
 
+def _tools_call_body(tool: str, arguments: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    """The one JSON-RPC envelope every tools/call in these suites sends."""
+    return {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": tool, "arguments": arguments, "_meta": META},
+    }
+
+
 async def tool_call(client: AsyncClient, tool: str, arguments: dict[str, JsonValue], *, key: str):
     """One keyed tools/call; returns the raw JSON-RPC result object."""
     response = await client.post(
         "/mcp",
-        json=json.loads(
-            json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "tools/call",
-                    "params": {"name": tool, "arguments": arguments, "_meta": META},
-                }
-            )
-        ),
+        json=_tools_call_body(tool, arguments),
         headers=_mcp_headers(key=key, tool=tool),
     )
     assert response.status_code == 200, response.text
@@ -108,16 +110,38 @@ async def anonymous_tool_call(
     del headers["X-API-Key"]
     response = await client.post(
         "/mcp",
-        json={
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {"name": tool, "arguments": arguments or {}, "_meta": META},
-        },
+        json=_tools_call_body(tool, arguments or {}),
         headers=headers,
     )
     assert response.status_code == 200, response.text
     return cast("dict[str, JsonValue]", response.json()["result"])
+
+
+async def direct_error_text(tool: str, arguments: dict[str, JsonValue]) -> tuple[str, dict[str, JsonValue]]:
+    """One tools/call straight at the handler: its error text, plus the result it came in.
+
+    No client stands in front of it, so a caller can assert on the result's own shape
+    (an error carries text only) without restating the JSON-RPC envelope.
+    """
+    body = _tools_call_body(tool, arguments)
+    status, payload = await handle_mcp_request(
+        body,
+        protocol_version_header=PROTOCOL,
+        method_header="tools/call",
+        name_header=tool,
+        settings=None,
+        shutdown_event=None,
+    )
+    assert status == 200, payload
+    assert isinstance(payload, dict), payload
+    result = payload["result"]
+    assert isinstance(result, dict), result
+    assert result["isError"] is True, result
+    content = result["content"]
+    assert isinstance(content, list) and content, content
+    first = content[0]
+    assert isinstance(first, dict), first
+    return str(first["text"]), result
 
 
 async def tool_error_text(

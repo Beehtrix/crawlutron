@@ -12,6 +12,7 @@ from typing import cast
 from fastapi import HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from crawlutron.models.error_response import ErrorEnvelope
@@ -27,6 +28,7 @@ from crawlutron.service.errors import (
     BROWSER_POOL_MESSAGE,
     BrowserPoolUnavailable,
     DomainError,
+    validation_details,
     validation_refusal,
 )
 from crawlutron.storage.ids import new_request_id
@@ -84,7 +86,7 @@ def http_error(status_code: int, code: str, message: str, details: JsonValue | N
 
 
 def validation_http_error(error: ValueError) -> HTTPException:
-    rendered = render_error(validation_refusal(error), ErrorDoor.REST)
+    rendered = render_error(validation_refusal(validation_details(error)), ErrorDoor.REST)
     return http_error(422, "validation_error", rendered.message, rendered.details)
 
 
@@ -95,18 +97,30 @@ def browser_pool_unavailable(message: str | None = None) -> BrowserPoolUnavailab
 
 
 async def validation_exception_handler(request: Request, exc: Exception) -> JSONResponse:
-    """Standardize on the ``ErrorResponse`` shape and strip pydantic internals.
+    """Standardize on the ``ErrorResponse`` shape, naming the way back from a typo'd key.
 
-    Typed ``Exception`` for Starlette's contravariant handler contract; the isinstance
-    check routes non-pydantic exceptions to the generic envelope, never the attribute access.
+    A non-pydantic exception routes to the generic envelope rather than an attribute access,
+    and the body's own model rides along so the seam answers a key typo (#2305).
     """
     if not isinstance(exc, RequestValidationError):
         return _internal_error_response()
-    sanitized: list[JsonValue] = [
-        cast(dict[str, JsonValue], {"loc": err.get("loc"), "msg": err.get("msg")}) for err in exc.errors()
-    ]
-    rendered = render_error(validation_refusal(exc, errors=sanitized), ErrorDoor.REST)
+    details = validation_details(exc, schema=_refusing_body_model(request))
+    rendered = render_error(validation_refusal(details), ErrorDoor.REST)
     return JSONResponse(status_code=rendered.status, content=rendered.envelope)
+
+
+def _refusing_body_model(request: Request) -> type[BaseModel] | None:
+    """The model this request's body is validated against, or None when there is no model.
+
+    FastAPI keeps it on the matched route (``body_field``); a handler called without a route,
+    or a body that is not a model, simply earns no key set -- never an exception.
+    """
+    route = request.scope.get("route")
+    body_field = getattr(route, "body_field", None)
+    annotation = getattr(getattr(body_field, "field_info", None), "annotation", None)
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        return annotation
+    return None
 
 
 async def http_exception_handler(request: Request, exc: Exception) -> JSONResponse:

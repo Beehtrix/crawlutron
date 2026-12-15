@@ -5,7 +5,10 @@ triplet verbatim — one exception family, no envelope construction below api.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+
 from crawlutron.models.json_value import JsonValue
+from crawlutron.models.request_keys import offender_lines, validation_details
 
 __all__ = [
     "AuthRefusal",
@@ -27,6 +30,7 @@ __all__ = [
     "WatchLimitExceeded",
     "WatchNotFound",
     "is_quota_refusal",
+    "validation_details",
     "validation_refusal",
 ]
 
@@ -141,12 +145,16 @@ class QuotaRefusal(DomainError):
         super().__init__(429, "quota_exceeded", message or QUOTA_EXCEEDED_MESSAGE, details)
 
 
-def validation_refusal(
-    error: Exception, *, status: int = 422, errors: list[JsonValue] | None = None
-) -> ValidationRefusal:
-    """The one validation_error triplet: stable message, raw text in structured details."""
-    detail: JsonValue = errors if errors is not None else [{"msg": str(error)}]
-    return ValidationRefusal("validation_error", VALIDATION_ERROR_MESSAGE, {"errors": detail}, status=status)
+def validation_refusal(details: Sequence[Mapping[str, JsonValue]], *, status: int = 422) -> ValidationRefusal:
+    """The stable sentence, then every offending field and its way back when one is known.
+
+    ``details`` is built once by :func:`crawlutron.models.request_keys.validation_details`;
+    this door only words it, so the REST envelope and the MCP text cannot disagree (#2305).
+    """
+    lines = offender_lines([entry for entry in details if entry.get("loc")])
+    message = VALIDATION_ERROR_MESSAGE if not lines else f"{VALIDATION_ERROR_MESSAGE}: {'; '.join(lines)}"
+    payload: list[JsonValue] = [dict(entry) for entry in details]
+    return ValidationRefusal("validation_error", message, {"errors": payload}, status=status)
 
 
 def is_quota_refusal(exc: object) -> bool:

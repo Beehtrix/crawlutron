@@ -7,11 +7,16 @@ from __future__ import annotations
 
 import argparse
 import os
-from collections.abc import Callable, Sequence
+import sys
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
-from typing import NoReturn
+from typing import NoReturn, TypeVar, overload
 
+from crawlutron.vocabulary.refusal import nearest_names
 from safe_url.url_redaction import redacted_marker
+
+#: Argparse's own namespace type variable, mirrored so this override keeps its contract.
+_N = TypeVar("_N")
 
 __all__ = [
     "CLIENT_FLAGS",
@@ -27,6 +32,9 @@ __all__ = [
 
 #: Characters that end an authority span.
 _AUTHORITY_STOPS = "/?#"
+
+#: A working value for a positional whose name says what it holds; no other name is guessed.
+_EXAMPLES = {"url": "https://example.com"}
 
 
 @dataclass(frozen=True)
@@ -58,11 +66,107 @@ class Flag:
 
 
 class SafeArgumentParser(argparse.ArgumentParser):
-    """An argument parser whose refusals never echo an operator value unmasked."""
+    """An argument parser whose refusals name the way back and never echo a credential.
+
+    Argparse dumps eleven lines of grammar above one useless line, blames the value beside a
+    typo, and names nothing; every console entry point inherits this one repair (#2304).
+    """
+
+    @overload
+    def parse_args(self, args: Iterable[str] | None = None, namespace: None = None) -> argparse.Namespace: ...
+    @overload
+    def parse_args(self, args: Iterable[str] | None, namespace: _N) -> _N: ...
+    @overload
+    def parse_args(self, *, namespace: _N) -> _N: ...
+
+    def parse_args(
+        self, args: Iterable[str] | None = None, namespace: _N | None = None
+    ) -> argparse.Namespace | _N | None:
+        """Read an unambiguous typo as the flag it meant, else refuse with the way back."""
+        argv = list(sys.argv[1:] if args is None else args)
+        return super().parse_args(self._read_intent(argv), namespace)
 
     def error(self, message: str) -> NoReturn:
-        """Mask the message, then delegate to argparse's own refusal."""
-        super().error(masked_text(message))
+        """The answer first, then one line of grammar -- never a usage block above the point."""
+        self.exit(2, f"{self.prog}: error: {masked_text(message)}\n{self._one_line_usage()}\n")
+
+    def _read_intent(self, argv: Sequence[str]) -> list[str]:
+        """A near-miss becomes the flag it meant, named aloud; a stranger is refused here.
+
+        One plausible neighbour is honoured and printed; two are named; none gets the set.
+        A unique prefix is argparse's own abbreviation, so it stays a working call.
+        """
+        known = {option for action in self._actions for option in action.option_strings}
+        accepted = sorted(known)
+        resolved: list[str] = []
+        for token in argv:
+            name = _option_name(token)
+            if name is None or name in known:
+                resolved.append(token)
+                continue
+            if name.startswith("--"):
+                prefixes = [option for option in accepted if option.startswith(name)]
+                if len(prefixes) == 1:
+                    resolved.append(token)
+                    continue
+                if prefixes:
+                    self._refuse_option(name, prefixes, accepted)
+            candidates = nearest_names(name, accepted)
+            if len(candidates) == 1:
+                self._print_message(f"{self.prog}: assuming {name!r} means {candidates[0]!r}\n", sys.stderr)
+                resolved.append(token.replace(name, candidates[0], 1))
+                continue
+            self._refuse_option(name, candidates, accepted)
+        return resolved
+
+    def _refuse_option(self, name: str, candidates: Sequence[str], accepted: Sequence[str]) -> NoReturn:
+        """Name the options it could have been, else the accepted set and one working example."""
+        if candidates:
+            offered = " or ".join(repr(candidate) for candidate in candidates)
+            self.error(f"{name!r} is not an option; it is closest to {offered}")
+        self.error(f"{name!r} is not an option; accepted options: {', '.join(accepted)}")
+
+    def _one_line_usage(self) -> str:
+        """The shape of a call plus one runnable example, in one line rather than eleven."""
+        named = " ".join(
+            action.metavar if isinstance(action.metavar, str) else action.dest
+            for action in self._actions
+            if not action.option_strings
+        )
+        shape = f"usage: {self.prog} [options] {named}".rstrip()
+        return f"{shape}; {self._way_back()}"
+
+    def _way_back(self) -> str:
+        """One copy-pasteable call when every positional's value is known, then the help door."""
+        example = self._example_call()
+        help_door = f"run {self.prog} --help for every option"
+        return help_door if example is None else f"e.g. {example}; {help_door}"
+
+    def _example_call(self) -> str | None:
+        """A call made only of values this door knows; guessing a value would be a lie."""
+        values: list[str] = []
+        for action in self._actions:
+            if action.option_strings:
+                continue
+            key = action.metavar if isinstance(action.metavar, str) else action.dest
+            value = _EXAMPLES.get(key)
+            if value is None:
+                return None
+            values.append(value)
+        return " ".join([self.prog, *values])
+
+
+def _option_name(token: str) -> str | None:
+    """The option a token names (``--key=v`` is ``--key``), or None when it is not an option.
+
+    A negative number is a value, not an option: argparse reads it that way and so must any
+    refusal that claims to know what the caller typed.
+    """
+    if not token.startswith("-"):
+        return None
+    name = token.split("=", 1)[0]
+    letter = name[2:] if name.startswith("--") else name[1:]
+    return name if letter and letter[0].isalpha() else None
 
 
 def masked_text(text: str) -> str:

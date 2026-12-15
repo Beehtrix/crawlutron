@@ -73,6 +73,7 @@ graph LR
     config_settings_retention --> config_settings_shapes
     config_settings_retention --> vocabulary_limits
     config_sidecar --> safety_safe_regex
+    console --> vocabulary_refusal
     console --> url_redaction
     delta --> _time
     delta --> models_crawl_result
@@ -271,6 +272,9 @@ graph LR
     models_render_request --> models_render_options_request
     models_render_request --> models_single_url_source_request
     models_render_request --> pydantic
+    models_request_keys --> models_json_value
+    models_request_keys --> vocabulary_refusal
+    models_request_keys --> pydantic
     models_request_profile_record --> models_json_value
     models_result_factory --> models_classification_evidence
     models_result_factory --> models_crawl_diagnostics
@@ -591,6 +595,7 @@ graph LR
     service_error_rendering --> service_errors
     service_error_rendering --> url_redaction
     service_errors --> models_json_value
+    service_errors --> models_request_keys
     service_job_batch --> admission_admission
     service_job_batch --> admission_admission_links
     service_job_batch --> models_crawl_result
@@ -1651,6 +1656,7 @@ graph LR
     crawlutron_mcp_server --> tool_results
     crawlutron_mcp_server --> pydantic
     tool_results --> models_json_value
+    tool_results --> models_request_keys
     tool_results --> safety_json_safe
     tool_results --> service_error_rendering
     tool_results --> service_errors
@@ -1764,6 +1770,7 @@ graph LR
     api_exceptions --> storage_ids
     api_exceptions --> api_security_headers
     api_exceptions --> fastapi
+    api_exceptions --> pydantic
     api_exceptions --> starlette
     api_exempt_route_boot --> api_route_layer
     api_exempt_route_boot --> fastapi

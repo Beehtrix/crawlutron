@@ -6,12 +6,13 @@ from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass
 from typing import cast
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel
 
 from crawlutron.models.json_value import JsonValue
+from crawlutron.models.request_keys import offender_lines
 from crawlutron.safety.json_safe import dump_json
 from crawlutron.service.error_rendering import ErrorDoor, mask_urls_for_display, render_error
-from crawlutron.service.errors import DomainError, ValidationRefusal
+from crawlutron.service.errors import DomainError, ValidationRefusal, validation_details
 from crawlutron_mcp.constants import SUPPORTED_PROTOCOL_VERSIONS
 
 #: An echoed header is never longer than the longest version the server speaks.
@@ -43,14 +44,12 @@ def bounded_echo(value: str) -> str:
 
 
 def validation_message(error: Exception) -> str:
-    if isinstance(error, ValidationError):
-        text = "; ".join(
-            f"{'.'.join(str(part) for part in err.get('loc', []))}: {err.get('msg', '')}"
-            for err in error.errors()
-        )
-    else:
-        text = str(error)
-    return mask_urls_for_display(text)
+    """The tool-error text: each offending argument, then the way back from a typo'd key.
+
+    Built from the same detail seam the REST envelope reads, so the two doors cannot
+    diverge (#2305); a value that failed keeps the caller's own words.
+    """
+    return mask_urls_for_display("; ".join(offender_lines(validation_details(error))))
 
 
 def tool_error_result(error: DomainError) -> ToolResult:

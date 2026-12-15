@@ -13,7 +13,7 @@ from pydantic import ValidationError
 from crawlutron.models.json_value import JsonValue
 from crawlutron.runtime.logging_config import TRACEBACK, redact_traceback
 from crawlutron.service.error_rendering import MachineCode, redact_urls_in_text
-from crawlutron.service.errors import ValidationRefusal
+from crawlutron.service.errors import validation_details, validation_refusal
 from crawlutron_mcp.constants import (
     CACHE_SCOPE,
     DEFAULT_TTL_MS,
@@ -287,7 +287,7 @@ async def call_tool(
     """Invoke one declared tool; the door environment forwards to dispatch."""
     from crawlutron_mcp.handlers import dispatch
     from crawlutron_mcp.registry import TOOLS_BY_NAME
-    from crawlutron_mcp.tool_results import tool_error_result, validation_message
+    from crawlutron_mcp.tool_results import tool_error_result
 
     params = body
 
@@ -304,14 +304,10 @@ async def call_tool(
     try:
         payload = spec.request_model(**arguments)
     except (ValidationError, ValueError) as error:
-        # Every tool is admitted through its request model; a pydantic error is a tool error.
-        result = tool_error_result(
-            ValidationRefusal(
-                "validation_error",
-                validation_message(error),
-                {"errors": [{"msg": str(error)}]},
-            )
-        )
+        # Every tool is admitted through its request model; a pydantic error is a tool error,
+        # and the model that refused the arguments names the way back from a typo (#2305).
+        details = validation_details(error, schema=spec.request_model)
+        result = tool_error_result(validation_refusal(details))
     else:
         result = await dispatch(
             spec, payload, settings=settings, shutdown_event=shutdown_event, container=container, **door
