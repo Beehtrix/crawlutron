@@ -5,11 +5,15 @@ Knobs come from CrawlerSettings (the one env home); explicit flags from the cont
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from pathlib import Path
 
+import uvicorn.config
+
 from crawlutron.config.env import get_env_int
 from crawlutron.config.settings import CrawlerSettings
+from crawlutron.vocabulary.log_levels import consumer_log_level
 
 __all__ = [
     "DEFAULT_LOG_LEVEL",
@@ -21,6 +25,8 @@ __all__ = [
     "resolve_workers",
     "runtime_from",
 ]
+
+_LOGGER = logging.getLogger(__name__)
 
 #: The ASGI application this app serves. The library owns the FastAPI app; the
 #: deployable unit owns the address it is served under.
@@ -93,6 +99,31 @@ def resolve_workers(workers: int | None, *, reload: bool = False) -> int:
     return get_env_int("CRAWLUTRON_WORKERS", 1, lo=1)
 
 
+def _runtime_log_level(name: str) -> str:
+    """The spelling uvicorn's own table holds for ``name``, naming any substitution.
+
+    Read live from ``uvicorn.config.LOG_LEVELS``, so a spelling the installed uvicorn
+    dropped resolves to ``info`` with an error naming the spelling and the accepted set.
+    """
+    honoured = name.strip().lower()
+    spelling = consumer_log_level(honoured)
+    accepted = uvicorn.config.LOG_LEVELS
+    if spelling not in accepted:
+        _LOGGER.error(
+            "log_level_unaccepted for %s: uvicorn accepts %s, so info is used",
+            honoured,
+            sorted(accepted),
+        )
+        return DEFAULT_LOG_LEVEL
+    if spelling != honoured:
+        _LOGGER.warning(
+            "log_level_alias for %s: reached uvicorn as %s",
+            honoured,
+            spelling,
+        )
+    return spelling
+
+
 def runtime_from(
     settings: CrawlerSettings,
     *,
@@ -113,6 +144,8 @@ def runtime_from(
         port=port,
         workers=resolved_workers,
         log_config=_resolve_log_config(log_config),
-        log_level=_resolve_string(log_level, _resolve_string(settings.log_level, DEFAULT_LOG_LEVEL)),
+        log_level=_runtime_log_level(
+            _resolve_string(log_level, _resolve_string(settings.log_level, DEFAULT_LOG_LEVEL))
+        ),
         reload=reload,
     )
