@@ -117,11 +117,12 @@ def _has_host_tld_shape(host: str) -> bool:
 def closest_command(token: str) -> str | None:
     """The one known subcommand this token could mean, or None when it is a guess.
 
-    A prefix of two or more characters is read as the command it spells, exactly as
+    A case-folded prefix of two or more characters is read as the command it spells, exactly as
     argparse reads one; anything else asks the shared similarity door, so ``u`` stays quiet.
     """
     if len(token) >= 2:
-        prefixed = [command for command in SUBCOMMANDS if command.startswith(token)]
+        folded = token.lower()
+        prefixed = [command for command in SUBCOMMANDS if command.startswith(folded)]
         if len(prefixed) == 1:
             return prefixed[0]
     matches = nearest_names(token, SUBCOMMANDS)

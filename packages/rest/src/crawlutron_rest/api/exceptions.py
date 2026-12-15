@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import logging
 from contextvars import ContextVar
-from typing import cast
 
 from fastapi import HTTPException, Request
 from fastapi.exceptions import RequestValidationError

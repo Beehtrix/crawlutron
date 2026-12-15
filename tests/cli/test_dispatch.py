@@ -14,7 +14,7 @@ import pytest
 from crawlutron.vocabulary.refusal import nearest_names
 from crawlutron_cli.__main__ import EXIT_SUCCESS, EXIT_USAGE, main
 from crawlutron_cli.client import CrawlClient
-from crawlutron_cli.dispatch import SUBCOMMANDS, closest_command, crawl_url
+from crawlutron_cli.dispatch import SUBCOMMANDS, closest_command, crawl_url, usage_error
 
 URL = "https://example.com/page"
 
@@ -148,6 +148,15 @@ def test_a_prefix_near_miss_is_answered_with_the_command_it_means(monkeypatch, c
     assert code == EXIT_USAGE
     assert requests == [], "a non-URL token must never reach the service"
     assert "did you mean 'service'?" in stderr, stderr
+
+
+def test_the_prefix_probe_folds_case_like_the_similarity_door():
+    """Kills the case-sensitive probe: ``SERV`` names ``service`` while one letter stays quiet."""
+    assert closest_command("SERV") == "service"
+    assert closest_command("Serv") == "service"
+    assert "did you mean 'service'?" in usage_error("SERV")
+    assert closest_command("u") is None
+    assert closest_command("p") is None
 
 
 def test_host_tld_requires_a_real_tld_not_a_single_label(monkeypatch, capsys):
