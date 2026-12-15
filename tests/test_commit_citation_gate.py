@@ -172,5 +172,4 @@ def test_a_missing_message_file_fails_loudly(tmp_path):
         check=False,
         timeout=30,
     )
-    assert completed.returncode == 2
-    assert "cannot read" in completed.stderr
+    assert_refusal(completed, exit_code=2, says="cannot read")

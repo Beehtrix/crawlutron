@@ -79,8 +79,7 @@ class TestImage:
                 "PATH": _refusing_docker_path(tmp_path),
             }
         )
-        assert result.returncode == 2
-        assert "GITHUB_ACTOR environment variable is required" in result.stderr
+        assert_env_refusal(result, "GITHUB_ACTOR")
 
     def test_pull_request_event_passed_explicitly_needs_no_actor_or_token(self, tmp_path: Path) -> None:
         """An explicit PR event logs in nowhere and never demands an actor or token."""

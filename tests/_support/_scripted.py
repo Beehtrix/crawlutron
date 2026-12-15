@@ -112,6 +112,7 @@ def assert_refusal(
     exit_code: int | None = None,
     stream: Stream = "stderr",
     lines: tuple[str, ...] | list[str] | None = None,
+    silent: str | None = None,
 ) -> None:
     """The four-part envelope: a code, a named cause, a clean other stream, no traceback.
 
@@ -127,6 +128,10 @@ def assert_refusal(
     reported = transcript.on(stream)
     if says is not None:
         assert says in reported, f"the refusal does not name {says!r}:\n{transcript.combined}"
+    if silent is not None:
+        assert silent not in reported, (
+            f"the refusal named {silent!r}, which is another law's cause:\n{reported}"
+        )
     if lines is not None:
         assert reported.splitlines() == list(lines), f"unexpected refusal transcript:\n{reported}"
     assert transcript.other(stream) == "", (

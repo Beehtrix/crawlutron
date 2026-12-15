@@ -7,6 +7,7 @@ import subprocess
 
 import pytest
 
+from tests._support._scripted import assert_env_refusal
 from tests._workflow_documents import jobs, workflow_document
 from tests.chokepoint_paths import REPO_ROOT
 from tests.chokepoint_walks import discovered_files
@@ -98,9 +99,7 @@ class TestInstallGraph:
 
     def test_missing_name_version_is_error(self) -> None:
         """Missing NAME or VERSION → exit 2."""
-        result = _run_script({})
-        assert result.returncode == 2
-        assert "NAME environment variable is required" in result.stderr
+        assert_env_refusal(_run_script({}), "NAME")
 
     def test_venv_creation_failure_is_exit_2(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, capsys: pytest.CaptureFixture[str]

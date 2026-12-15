@@ -27,6 +27,7 @@ from tests._ci_contract import (
     _jobs,
 )
 from tests._release_git import git_env
+from tests._support._scripted import assert_refusal, assert_success
 from tests._walk_primitives import package_roots, read_file_text
 from tests.config._ci_model import PRECOMMIT
 
@@ -205,10 +206,7 @@ def test_every_hook_resolves_the_service_root_in_both_layouts(tmp_path_factory) 
 
     for layout in ("nested", "root"):
         service_root, completed = _run_gate_entry_in_layout(tmp_path_factory.mktemp(layout), layout)
-        assert completed.returncode == 0, (
-            f"the gate entry failed in the {layout} layout, so this config does not work "
-            f"in that layout:\nstdout:\n{completed.stdout}\nstderr:\n{completed.stderr}"
-        )
+        assert_success(completed, says=str(service_root))
         assert completed.stdout.strip() == str(service_root), (
             f"the gate ran somewhere other than the {layout} service root: "
             f"expected {service_root}, got {completed.stdout.strip()!r}"
@@ -255,8 +253,7 @@ def test_the_gate_helper_fails_loudly_with_no_argument() -> None:
     command reported success. A guard fails it instead of confirming nothing.
     """
     completed = _run_gate(GATE_HELPER, [], SERVICE_ROOT)
-    assert completed.returncode != 0, "scripts/gate with no args must not silently exit 0"
-    assert "no gate command" in completed.stderr
+    assert_refusal(completed, says="no gate command")
 
 
 def test_the_gate_venv_guard_names_the_dev_extra(tmp_path_factory) -> None:
@@ -266,8 +263,7 @@ def test_the_gate_venv_guard_names_the_dev_extra(tmp_path_factory) -> None:
     repo = tmp_path_factory.mktemp("novenv")
     service_root = _gate_repo(repo, layout="root", venv=False)
     completed = _run_gate(service_root / "scripts" / "gate", [".venv/bin/python", "-c", "print(1)"], repo)
-    assert completed.returncode != 0, "a missing venv must fail the gate helper"
-    assert "pyproject.toml's dev extra" in completed.stderr
+    assert_refusal(completed, says="pyproject.toml's dev extra")
 
 
 def _gate_repo(repo: Path, *, layout: str, venv: bool) -> Path:

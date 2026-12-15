@@ -109,6 +109,14 @@ def test_the_three_outcomes_are_distinguished_by_output() -> None:
     assert_success(ScriptedResult(0, "ok\n", ""))
 
 
+def test_a_refusal_must_not_name_another_laws_cause() -> None:
+    """Mutant: a helper that ignores ``silent`` and credits whichever law it finds."""
+    wrong_law = ScriptedResult(1, "", "PROBE-AUTHOR LAW applies here\n")
+    assert_refusal(wrong_law, says="PROBE-AUTHOR LAW", silent="SCHEMA LAW")
+    with pytest.raises(AssertionError, match="which is another law's cause"):
+        assert_refusal(wrong_law, says="PROBE-AUTHOR LAW", silent="PROBE-AUTHOR LAW")
+
+
 def test_no_traceback_reads_only_stderr() -> None:
     """The law is about the error stream; a payload naming the word is not a crash."""
     assert_no_traceback(ScriptedResult(0, "Traceback is a word in this payload\n", ""))

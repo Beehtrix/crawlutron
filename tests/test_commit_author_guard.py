@@ -17,6 +17,7 @@ import scripts.git_files as git_files
 from scripts.executables import GIT, require_executable
 from tests._release_git import git_env
 from tests._subprocess_helpers import run_cmd
+from tests._support._scripted import assert_refusal, assert_success
 from tests.chokepoint_paths import REPO_ROOT
 
 OWNER_NAME, OWNER_EMAIL = "Adam Owner", "owner@crawlutron.dev"
@@ -89,22 +90,19 @@ def _commit(
     ids=["canonical", "mixed-case", "lowercase", "spaced-colon"],
 )
 def test_a_co_author_trailer_is_refused_naming_the_trailer_law(repo: Path, trailer: str) -> None:
-    completed = _commit(repo, trailer=trailer)
-    assert completed.returncode != 0, f"the hook admitted a co-author trailer: {trailer!r}"
-    assert "CO-AUTHOR TRAILER LAW" in completed.stderr
-    assert "PROBE-AUTHOR LAW" not in completed.stderr
+    assert_refusal(_commit(repo, trailer=trailer), says="CO-AUTHOR TRAILER LAW", silent="PROBE-AUTHOR LAW")
 
 
 def test_a_probe_author_is_refused_naming_the_probe_author_law(repo: Path) -> None:
-    completed = _commit(repo, name=PROBE_NAME, email=PROBE_EMAIL)
-    assert completed.returncode != 0, "the hook admitted a probe-authored commit"
-    assert "PROBE-AUTHOR LAW" in completed.stderr
-    assert "CO-AUTHOR TRAILER LAW" not in completed.stderr
+    assert_refusal(
+        _commit(repo, name=PROBE_NAME, email=PROBE_EMAIL),
+        says="PROBE-AUTHOR LAW",
+        silent="CO-AUTHOR TRAILER LAW",
+    )
 
 
 def test_an_owner_authored_cited_commit_is_admitted(repo: Path) -> None:
-    completed = _commit(repo)
-    assert completed.returncode == 0, completed.stderr
+    assert_success(_commit(repo))
 
 
 @pytest.mark.parametrize(
@@ -114,10 +112,11 @@ def test_an_owner_authored_cited_commit_is_admitted(repo: Path) -> None:
 )
 def test_a_probe_author_is_refused_whatever_the_subject_type(repo: Path, subject: str) -> None:
     """The author law runs on every message: a breaking feat must not skip it."""
-    completed = _commit(repo, name=PROBE_NAME, email=PROBE_EMAIL, subject=subject)
-    assert completed.returncode != 0, f"the hook admitted a probe-authored {subject!r}"
-    assert "PROBE-AUTHOR LAW" in completed.stderr
-    assert "SCHEMA LAW" not in completed.stderr
+    assert_refusal(
+        _commit(repo, name=PROBE_NAME, email=PROBE_EMAIL, subject=subject),
+        says="PROBE-AUTHOR LAW",
+        silent="SCHEMA LAW",
+    )
 
 
 @pytest.mark.parametrize(
@@ -174,8 +173,7 @@ def test_an_owner_authored_breaking_feat_still_reaches_the_schema_law(
 )
 def test_a_prose_mention_of_a_co_author_is_not_a_trailer(repo: Path, prose: str) -> None:
     """Git parses trailers from trailer blocks only, so a prose mention is admitted."""
-    completed = _commit(repo, trailer=prose)
-    assert completed.returncode == 0, completed.stderr
+    assert_success(_commit(repo, trailer=prose))
 
 
 @pytest.mark.parametrize(
@@ -188,9 +186,7 @@ def test_a_prose_mention_of_a_co_author_is_not_a_trailer(repo: Path, prose: str)
 )
 def test_a_co_author_trailer_across_a_patch_divider_is_refused(repo: Path, trailer: str) -> None:
     """A ``---`` divider hides the trailer from one parse or the other, never from both."""
-    completed = _commit(repo, trailer=trailer)
-    assert completed.returncode != 0, f"the hook admitted a trailer across a divider: {trailer!r}"
-    assert "CO-AUTHOR TRAILER LAW" in completed.stderr
+    assert_refusal(_commit(repo, trailer=trailer), says="CO-AUTHOR TRAILER LAW")
 
 
 def test_a_trailer_glued_to_a_divider_line_is_not_a_trailer(repo: Path) -> None:
@@ -199,8 +195,7 @@ def test_a_trailer_glued_to_a_divider_line_is_not_a_trailer(repo: Path) -> None:
     The law follows git's parser, so this shape is quiet under both parses; it is
     pinned so a future widening cannot red prose that git never read as a trailer.
     """
-    completed = _commit(repo, trailer="\n---\nCo-authored-by: Gate Probe <gate@example.invalid>\n")
-    assert completed.returncode == 0, completed.stderr
+    assert_success(_commit(repo, trailer="\n---\nCo-authored-by: Gate Probe <gate@example.invalid>\n"))
 
 
 @pytest.mark.parametrize(
@@ -214,9 +209,7 @@ def test_a_trailer_glued_to_a_divider_line_is_not_a_trailer(repo: Path) -> None:
 )
 def test_a_co_author_trailer_git_still_parses_is_refused(repo: Path, trailer: str) -> None:
     """Git's parser ignores case, colon spacing and folding, so the gate follows it."""
-    completed = _commit(repo, trailer=trailer)
-    assert completed.returncode != 0, f"the hook admitted a parsed trailer: {trailer!r}"
-    assert "CO-AUTHOR TRAILER LAW" in completed.stderr
+    assert_refusal(_commit(repo, trailer=trailer), says="CO-AUTHOR TRAILER LAW")
 
 
 def test_a_newline_before_the_colon_is_not_a_trailer(repo: Path) -> None:
@@ -225,8 +218,7 @@ def test_a_newline_before_the_colon_is_not_a_trailer(repo: Path) -> None:
     The pre-filter must not match either: ``\\s*`` would read the newline as the
     separator and red this prose shape without git ever parsing a trailer.
     """
-    completed = _commit(repo, trailer="\nCo-authored-by\n: Gate Probe <gate@example.invalid>\n")
-    assert completed.returncode == 0, completed.stderr
+    assert_success(_commit(repo, trailer="\nCo-authored-by\n: Gate Probe <gate@example.invalid>\n"))
 
 
 def test_the_candidate_pre_filter_never_spans_a_newline() -> None:

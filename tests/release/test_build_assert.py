@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from tests._support._scripted import assert_env_refusal, assert_refusal
 from tests.chokepoint_paths import REPO_ROOT
 from tests.release._test_base import _make_script_runner
 
@@ -14,9 +15,7 @@ class TestBuildAssert:
 
     def test_missing_selector_version_is_error(self) -> None:
         """Missing SELECTOR or EXPECTED_VERSION → exit 2."""
-        result = _run_script({})
-        assert result.returncode == 2
-        assert "SELECTOR environment variable is required" in result.stderr
+        assert_env_refusal(_run_script({}), "SELECTOR")
 
     def test_build_failure_is_exit_3(self) -> None:
         """Build failure → exit 3."""
@@ -26,8 +25,7 @@ class TestBuildAssert:
                 "EXPECTED_VERSION": "0.5.0",
             }
         )
-        assert result.returncode == 3
-        assert "Build failed" in result.stderr
+        assert_refusal(result, exit_code=3, says="Build failed")
 
     def test_uv_build_called_with_package_and_out_dir(self) -> None:
         """uv build called with --package and --out-dir dist."""
