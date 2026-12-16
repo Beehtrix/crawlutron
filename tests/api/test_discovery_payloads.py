@@ -1,7 +1,9 @@
 """Capabilities, agent-hints and well-known discovery payload contracts."""
 
+from crawlutron.admission.render_options import policy_wants_markdown
 from crawlutron.config.settings import CrawlerSettings
 from crawlutron.models.capabilities_response import CapabilitiesResponse
+from crawlutron.models.crawl_policy import CrawlPolicy
 from crawlutron.models.crawl_strategy import CrawlStrategy
 from crawlutron_rest.discovery.agent_hints import (
     EXAMPLE_POLICIES,
@@ -101,6 +103,28 @@ class TestCapabilitiesPayload:
         assert "/v1/jobs" in timing["large_crawl_guidance"]
 
 
+#: The Markdown-default claims a /v1/crawl description can carry, by direction;
+#: both directions are listed so a flipped default reads as "wrong", not "silent".
+_MARKDOWN_DEFAULT_CLAIMS: tuple[tuple[bool, tuple[str, ...]], ...] = (
+    (True, ("unless include_markdown is false", "markdown is returned by default", "default is true")),
+    (False, ("Markdown is opt-in", "include_markdown to true", "default is false", "markdown as null")),
+)
+
+
+def _stated_markdown_default(description: str) -> bool | None:
+    """The default the text states: True (on), False (opt-in), or None when silent."""
+    for stated, claims in _MARKDOWN_DEFAULT_CLAIMS:
+        if any(claim in description for claim in claims):
+            return stated
+    return None
+
+
+async def _crawl_description(client) -> str:
+    """The live /v1/crawl description from /openapi.json."""
+    openapi = (await client.get("/openapi.json")).json()
+    return openapi["paths"]["/v1/crawl"]["post"]["description"]
+
+
 class TestCapabilitiesWireContract:
     """Serialize through the real endpoint, not the raw dict.
 
@@ -118,6 +142,21 @@ class TestCapabilitiesWireContract:
         assert "async_mode" in timing["large_crawl_guidance"]
         assert "/v1/jobs" in timing["large_crawl_guidance"]
         assert body["features"]["async_mode"] is True
+
+    async def test_openapi_markdown_default_matches_the_default_policy(self, async_client):
+        """The /v1/crawl text must state the default the default policy actually applies."""
+        stated = _stated_markdown_default(await _crawl_description(async_client))
+        assert stated is not None, "the crawl description must state the Markdown default"
+        assert stated is policy_wants_markdown(CrawlPolicy())
+
+    async def test_the_markdown_default_reader_rejects_a_flipped_direction(self, async_client):
+        """Mutation proof: both wrong-direction shapes read as on-by-default, so the row above reds."""
+        description = await _crawl_description(async_client)
+        flipped_value = description.replace("default is false", "default is true")
+        flipped_claim = "Markdown is returned unless include_markdown is false."
+        assert flipped_value != description
+        for mutant in (flipped_value, flipped_claim):
+            assert _stated_markdown_default(mutant) is True
 
     async def test_timing_guidance_is_one_string_shared_by_every_surface(self, async_client):
         """The no-time-ceiling guidance shipped as three hand-maintained copies.
