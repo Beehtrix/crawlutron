@@ -74,6 +74,25 @@ class AnchorScanner:
         self._link_url = ""
         self._link_rel: tuple[str, ...] = ()
         self._link_text_parts: list[str] = []
+        #: Display text carried by attributes when the anchor has no text child:
+        #: the anchor's own aria-label/title, else the first inner image's alt/title.
+        self._link_fallback = ""
+
+    @staticmethod
+    def own_fallback(attrs: dict[str, str]) -> str:
+        """The anchor's own attribute fallback: its aria-label, else its title."""
+        return attrs.get("aria-label") or attrs.get("title") or ""
+
+    @staticmethod
+    def image_fallback(tag: str, attrs: dict[str, str], current: str) -> str:
+        """One inner start tag's contribution: the first image's alt, else title.
+
+        The one rule both link collectors apply event by event, so the tokenizer
+        and the tree walk cannot disagree about which image's text wins.
+        """
+        if tag != "img" or current:
+            return current
+        return attrs.get("alt") or attrs.get("title") or ""
 
     @property
     def in_link(self) -> bool:
@@ -81,13 +100,16 @@ class AnchorScanner:
         return self._in_link
 
     def scan_starttag(self, tag: str, attrs: dict[str, str]) -> None:
-        """Open an anchor on ``<a>``; every other tag is the caller's business."""
-        if tag != "a":
+        """Open an anchor on ``<a>``; remember the first usable attribute fallback."""
+        if tag == "a":
+            self._in_link = True
+            self._link_url = attrs.get("href", "").strip()
+            self._link_rel = tuple(attrs.get("rel", "").split())
+            self._link_text_parts = []
+            self._link_fallback = self.own_fallback(attrs)
             return
-        self._in_link = True
-        self._link_url = attrs.get("href", "").strip()
-        self._link_rel = tuple(attrs.get("rel", "").split())
-        self._link_text_parts = []
+        if self._in_link:
+            self._link_fallback = self.image_fallback(tag, attrs, self._link_fallback)
 
     def scan_data(self, data: str) -> None:
         """Collect anchor text while inside one."""
