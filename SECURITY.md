@@ -80,12 +80,22 @@ It is a powerful SSRF-enabled service that:
   ValueError naming the field), so a resumed job fails loud and typed instead
   of crawling with `Authorization: Bearer [REDACTED]`; re-supply the caller's
   credentials to resume a credentialed crawl. The `watches.webhook_url`
-  column is covered by the same law: `WebhookTarget.admit` refuses a webhook
-  URL whose query carries a credential-shaped parameter name (typed ValueError
-  → 422 at the create door), so a secret can never enter the column to persist.
-  Secrets reach the webhook receiver in the HMAC-signed POST body, never URL
-  params. Pre-existing rows from before this refusal carry it unredacted
-  (dev-stage stores are disposable; no migration).
+  column is covered by the same law twice over: `WebhookTarget.admit` refuses
+  a webhook URL whose query carries a credential-shaped parameter name (typed
+  ValueError → 422 at the create door), and the column stores the target only
+  encrypted, bound to its watch id by the shared at-rest cipher
+  (`packages/core/src/crawlutron/storage/at_rest.py`); a store with no encryption key refuses a webhook
+  registration by name instead of writing it verbatim, while pre-existing plaintext
+  targets stay readable so an unkeyed deployment keeps delivering until a key is
+  configured and the boot pass seals them. The schema seeds a pending seal row (NULL
+  `sealed_at`); the one-time boot pass re-seals pre-encryption rows and stamps it,
+  even when the store already holds encrypted rows. A stamped seal, a missing marker
+  row, or a store holding encrypted rows refuses a plaintext row as `sealed` at its
+  first read, so the refusal does not depend on the process that ran the pass, and
+  deleting the marker never re-adopts the plaintext era. The same cipher binds
+  coordination-cookie rows to their (namespace, host) slot and seals their plaintext
+  era the same way. Secrets reach the webhook receiver in the HMAC-signed POST
+  body, never URL params.
 - **S6 — browser-initiated requests are proxy-mediated, route checks are
   per-request.** The browser is launched with the loopback egress proxy
   (`packages/core/src/crawlutron/transport/browser_targets.py`, wired via
