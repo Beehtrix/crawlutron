@@ -286,7 +286,10 @@ DECLARED_SURFACE_RATCHET = {
     # #677: known_reasons is the public door the producer->table loop gate reads.
     "packages/core/src/crawlutron/service/admit_endpoint.py": (3, 2),
     # #941: merged key-verify and anonymous throttle into one rest chokepoint.
-    "packages/rest/src/crawlutron_rest/api/throttle.py": (7, 4),
+    # #915 lowers (7, 4) -> (4, 3): the middleware moved to its own module.
+    "packages/rest/src/crawlutron_rest/api/throttle.py": (4, 3),
+    # #915: the anonymous meter middleware over the derived posture map.
+    "packages/rest/src/crawlutron_rest/api/anonymous_meter_middleware.py": (3, 1),
     # #1481: shared-store ownership split out at the 500-line ceiling.
     "packages/rest/src/crawlutron_rest/api/throttle_store_ownership.py": (2, 2),
     "packages/core/src/crawlutron/service/policy_defaults.py": (2, 0),
@@ -334,8 +337,13 @@ DECLARED_SURFACE_RATCHET = {
     # #644: the one declaration of the module-level feature routers.
     "packages/rest/src/crawlutron_rest/api/router_registry.py": (1, 0),
     # #664/#668: the auth+metering layer; #1857 collapses the guard rosters into the
-    # one partition (14, 5): refusing, resolving, meter-only, plus the refusal table.
-    "packages/rest/src/crawlutron_rest/api/route_layer.py": (14, 5),
+    # one partition (14, 5); #915 raises to (21, 11) for the posture factories.
+    "packages/rest/src/crawlutron_rest/api/route_layer.py": (21, 11),
+    # #915: the one declaration of RoutePolicy, the posture every router stamps.
+    "packages/rest/src/crawlutron_rest/api/route_policy.py": (1, 0),
+    # #915: the derived (method, path) -> posture map builder.
+    "packages/rest/src/crawlutron_rest/api/route_postures.py": (1, 1),
+    "packages/rest/src/crawlutron_rest/api/route_boot.py": (1, 1),
     # #818: the fail-closed boot validator for the layer-exempt ratchet.
     "packages/rest/src/crawlutron_rest/api/exempt_route_boot.py": (2, 2),
     # #668: the anonymous IP-bucket meter over the docs surfaces, /mcp

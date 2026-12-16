@@ -159,6 +159,11 @@ def _build_app(
     )
     install_error_surface(app)
     _include_routers(app)
+    from crawlutron_rest.api.route_boot import validate_route_postures
+    from crawlutron_rest.api.route_postures import build_route_postures
+
+    validate_route_postures(app)
+    app.state.route_postures = build_route_postures(app)
     return app
 
 
@@ -227,6 +232,7 @@ def install_error_surface(app) -> None:
     from starlette.exceptions import HTTPException as StarletteHTTPException
 
     from crawlutron.service.errors import DomainError
+    from crawlutron_rest.api.anonymous_meter_middleware import throttle_anonymous_surfaces
     from crawlutron_rest.api.exceptions import (
         domain_error_handler,
         http_exception_handler,
@@ -234,7 +240,6 @@ def install_error_surface(app) -> None:
     )
     from crawlutron_rest.api.middleware import limit_request_body, reject_hostile_origin
     from crawlutron_rest.api.security_headers import install_security_headers
-    from crawlutron_rest.api.throttle import throttle_anonymous_surfaces
 
     app.middleware("http")(reject_hostile_origin)
     app.middleware("http")(limit_request_body)

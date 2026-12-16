@@ -1719,6 +1719,12 @@ graph LR
     api_admit_router --> api_dependencies
     api_admit_router --> api_route_layer
     api_admit_router --> fastapi
+    api_anonymous_meter_middleware --> api_client_identity
+    api_anonymous_meter_middleware --> api_credentials
+    api_anonymous_meter_middleware --> api_route_policy
+    api_anonymous_meter_middleware --> api_throttle
+    api_anonymous_meter_middleware --> api_throttle_refusal
+    api_anonymous_meter_middleware --> starlette
     api_caller_auth --> models_caller_identity
     api_caller_auth --> models_error_response
     api_caller_auth --> runtime_metrics
@@ -1854,6 +1860,7 @@ graph LR
     api_mcp_router --> crawlutron_mcp_server
     api_mcp_router --> api_caller_auth
     api_mcp_router --> api_dependencies
+    api_mcp_router --> api_route_layer
     api_mcp_router --> fastapi
     api_metrics_router --> runtime_metrics
     api_metrics_router --> api_route_layer
@@ -1872,12 +1879,17 @@ graph LR
     api_policy_router --> api_exceptions
     api_policy_router --> api_route_layer
     api_policy_router --> fastapi
+    api_route_boot --> api_exempt_route_boot
+    api_route_boot --> api_route_layer
     api_route_layer --> models_caller_identity
     api_route_layer --> api_caller_auth
     api_route_layer --> api_credentials
     api_route_layer --> api_dependencies
+    api_route_layer --> api_route_policy
     api_route_layer --> api_throttle
     api_route_layer --> fastapi
+    api_route_postures --> api_route_layer
+    api_route_postures --> fastapi
     api_security_headers --> pydantic
     api_security_headers --> starlette
     api_throttle --> runtime_metrics
@@ -1886,9 +1898,7 @@ graph LR
     api_throttle --> storage_coordination_store
     api_throttle --> storage_coordination_throttle_store
     api_throttle --> transport_freshness
-    api_throttle --> api_client_identity
-    api_throttle --> api_credentials
-    api_throttle --> api_throttle_refusal
+    api_throttle --> api_route_policy
     api_throttle --> api_throttle_store_ownership
     api_throttle_refusal --> service_error_rendering
     api_throttle_refusal --> constants
@@ -1926,6 +1936,7 @@ graph LR
     discovery_agent_hints --> vocabulary_limits
     discovery_agent_hints --> vocabulary_strategies
     discovery_agent_hints --> registry
+    discovery_agent_hints --> api_route_layer
     discovery_agent_hints --> fastapi
     discovery_capabilities --> config_settings
     discovery_capabilities --> discovery_links
@@ -1941,10 +1952,12 @@ graph LR
     discovery_capabilities --> vocabulary_taxonomy
     discovery_capabilities --> registry
     discovery_capabilities --> api_dependencies
+    discovery_capabilities --> api_route_layer
     discovery_capabilities --> fastapi
     discovery_health --> models_health_response
     discovery_health --> models_readiness_response
     discovery_health --> runtime_readiness_state
+    discovery_health --> api_route_layer
     discovery_health --> fastapi
     discovery_recommended --> discovery_recommended_surface
     discovery_recommended_surface --> api_router_identity
@@ -1955,6 +1968,7 @@ graph LR
     discovery_well_known --> models_discovery_response
     discovery_well_known --> models_service_identity
     discovery_well_known --> api_dependencies
+    discovery_well_known --> api_route_layer
     discovery_well_known --> discovery_recommended
     discovery_well_known --> fastapi
     main --> config_settings
@@ -1981,10 +1995,13 @@ graph LR
     main --> transport_http_client_pool
     main --> vocabulary_identity
     main --> vocabulary_limits
+    main --> api_anonymous_meter_middleware
     main --> api_exceptions
     main --> api_exempt_route_boot
     main --> api_mcp_router
     main --> api_middleware
+    main --> api_route_boot
+    main --> api_route_postures
     main --> api_router_registry
     main --> api_security_headers
     main --> api_throttle
