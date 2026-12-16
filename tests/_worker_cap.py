@@ -1,7 +1,7 @@
-"""Cap xdist workers from CRAWLUTRON_PYTEST_WORKERS; unset leaves the run untouched.
+"""Cap xdist workers from PYTEST_WORKER_CAP; unset leaves the run untouched.
 
-A cap, never a switch: it only lowers the count xdist already resolved, so it never
-parallelises a serial run and never raises an explicit ``-n``.
+A cap, never a switch: it only lowers xdist's resolved count, so it never parallelises
+a serial run nor raises ``-n``; the name stays out of the ``CRAWLUTRON_`` namespace.
 """
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ import os
 
 import pytest
 
-WORKERS_ENV = "CRAWLUTRON_PYTEST_WORKERS"
+WORKERS_ENV = "PYTEST_WORKER_CAP"
 
 
 def declared_workers() -> int | None:
@@ -34,7 +34,7 @@ def apply_worker_cap(config: pytest.Config) -> None:
     workers = declared_workers()
     if workers is None:
         return
-    resolved = config.option.numprocesses
+    resolved = getattr(config.option, "numprocesses", None)
     if not isinstance(resolved, int):
         return
     capped = min(workers, resolved)
