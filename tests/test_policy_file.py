@@ -248,16 +248,24 @@ def test_the_accepted_roster_maps_every_short_key_to_a_field_key() -> None:
 
 
 def test_the_closure_covers_every_settings_field_and_every_policy_tier_field() -> None:
-    """PolicyTier's limits are the only tier fields, and each names a settings default field."""
+    """Each PolicyTier field resolves through the roster to a file-expressible settings field."""
     roster = accepted_key_roster()
-    limits = {item.key: item for item in roster if item.table == "limits"}
-    tier_names = set(PolicyTier.__dataclass_fields__)
-    assert set(limits) == tier_names
+    by_field = {item.field: item for item in roster}
+    accepted = accepted_field_names()
+    settings_fields = {item.name for item in fields(CrawlerSettings)}
+    declared_tier_fields = set(PolicyTier.__dataclass_fields__)
+    tier_names = {
+        name.removeprefix("default_")
+        for name in by_field
+        if name in declared_tier_fields or name.removeprefix("default_") in declared_tier_fields
+    }
+    assert tier_names == declared_tier_fields
     for tier_name in tier_names:
-        settings_field = f"default_{tier_name}"
-        assert settings_field in accepted_field_names()
-        assert limits[tier_name].field == settings_field
-        assert limits[tier_name].env_name == f"CRAWLUTRON_{settings_field.upper()}"
+        settings_field = tier_name if tier_name in accepted else f"default_{tier_name}"
+        assert settings_field in accepted
+        assert settings_field in by_field
+        assert settings_field in settings_fields
+        assert by_field[settings_field].env_name == f"CRAWLUTRON_{settings_field.upper()}"
 
 
 def test_the_roster_document_agrees_with_the_loader_in_both_directions() -> None:
