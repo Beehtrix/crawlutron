@@ -50,6 +50,51 @@ def test_the_refusal_carries_a_stable_code_for_the_error_envelope() -> None:
     assert refusal.code == "service_unreachable"
 
 
+def test_the_refusal_masks_credentials_in_the_service_address() -> None:
+    """Userinfo in a service URL never survives the refusal boundary, in either field."""
+    refusal = ServiceRefusal(
+        "http://user:supersecret@evil.example.com",
+        "failed calling http://user:supersecret@evil.example.com/x",
+    )
+    assert "supersecret" not in str(refusal)
+    assert "supersecret" not in refusal.base_url
+    assert "supersecret" not in refusal.detail
+    assert "[REDACTED]" in str(refusal)
+    assert refusal.base_url == "http://[REDACTED]@evil.example.com"
+    assert refusal.detail == "failed calling http://[REDACTED]@evil.example.com/x"
+
+
+def test_the_refusal_masks_retry_after_and_every_string_leaf_of_data() -> None:
+    """The constructor is the mask boundary: retry_after and nested data strings never leak."""
+    secret_url = "http://user:supersecret@evil.example.com/x?token=tok999"
+    masked_url = "http://[REDACTED]@evil.example.com/x?token=[REDACTED]"
+    refusal = ServiceRefusal(
+        "http://service",
+        "detail",
+        status=429,
+        rpc_code=-31002,
+        code="throttled",
+        message=f"retry at {secret_url}",
+        data={
+            "code": "throttled",
+            "hint": secret_url,
+            "count": 3,
+            "nested": [secret_url, {"also": secret_url}],
+        },
+        retry_after=secret_url,
+    )
+    assert "supersecret" not in str(refusal)
+    assert "supersecret" not in repr(refusal)
+    assert "tok999" not in str(refusal)
+    assert refusal.retry_after == masked_url
+    assert refusal.data == {
+        "code": "throttled",
+        "hint": masked_url,
+        "count": 3,
+        "nested": [masked_url, {"also": masked_url}],
+    }
+
+
 def test_the_library_transport_module_imports_no_service_internals() -> None:
     """The port module is the seam: it may not pull in the service's cores or stores."""
     source = inspect.getsource(transport)
