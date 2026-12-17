@@ -902,6 +902,7 @@ graph LR
     service_webhooks --> host_policy
     service_webhooks --> normalized_url
     service_webhooks --> url_redaction
+    storage__conn_state --> runtime_process_state
     storage_admin_audit_store --> storage_coordination_store
     storage_admin_audit_store --> storage_migrations_manifest
     storage_admin_audit_store --> storage_safe_db
@@ -1063,6 +1064,7 @@ graph LR
     storage_result_store --> host_policy
     storage_result_store --> url_redaction
     storage_safe_db --> runtime_process_state
+    storage_safe_db --> storage__conn_state
     storage_safe_db --> storage_read_door_registry
     storage_sqlite_store --> runtime_process_state
     storage_sync_slots --> models_quota_count
@@ -1464,6 +1466,7 @@ graph LR
     transport_results --> vocabulary_taxonomy
     transport_results --> normalized_url
     transport_robots --> models_http_fetcher
+    transport_robots --> runtime_process_state
     transport_robots --> safety_bounded_ttl
     transport_robots --> transport_discovery_fetch
     transport_robots --> transport_fetch_helpers

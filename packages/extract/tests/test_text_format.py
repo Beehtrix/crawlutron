@@ -37,10 +37,11 @@ def test_csv_mixed_line_endings():
 
 
 def test_csv_over_cap():
-    rows = b"\n".join(b"col1,col2" for _ in range(1_000_001))
-    content = b"col1,col2\n" + rows
     limits = ExtractLimits(max_table_rows=10)
+    rows = b"\n".join(b"col1,col2" for _ in range(limits.max_table_rows))
+    content = b"col1,col2\n" + rows
     result = extract(content, "text/csv", limits=limits)
+    assert result.metadata["rows"] == str(limits.max_table_rows)
     assert len(result.tables) <= 10
     assert result.truncated
     assert "table_rows_capped" in result.flags

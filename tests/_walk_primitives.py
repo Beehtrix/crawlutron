@@ -5,20 +5,29 @@ their single door while ``scripts/`` no longer imports the test tree (#2010).
 """
 
 import ast
+import inspect
 import io
 import pathlib
 import re
+import sys
 import tokenize
 import weakref
 from collections.abc import Callable, Sequence
 from functools import cache
+from typing import Protocol, cast
 
 # Redundant aliases are explicit re-exports: the suite imports these names from here.
 from scripts.walk_primitives import _PARSE_CACHE as _PARSE_CACHE
 from scripts.walk_primitives import _parsed_copy as _parsed_copy
-from scripts.walk_primitives import canonical_tree, discovered_files, read_file_text
+from scripts.walk_primitives import (
+    canonical_tree,
+    canonical_tree_from_source,
+    discovered_files,
+    read_file_text,
+)
 from scripts.walk_primitives import clear_discovery_cache as clear_discovery_cache
 from scripts.walk_primitives import parsed_source as parsed_source
+from scripts.walk_primitives import tree_paths_under as tree_paths_under
 from scripts.walk_primitives import trees_under as trees_under
 from utils.paths import (
     ADMISSION_ROOT,
@@ -63,6 +72,7 @@ __all__ = [
     "TESTS_DIR",
     "TRANSPORT_DIR",
     "canonical_tree",
+    "canonical_tree_from_source",
     "discovered_files",
     "get_test_roots",
     "import_roots",
@@ -81,6 +91,7 @@ __all__ = [
     "scan_findings",
     "scan_roots",
     "scanned_files",
+    "tree_paths_under",
     "uv_workspace_members",
     "workspace_package_dirs",
     "workspace_project",
@@ -296,3 +307,91 @@ def attribute_call_on(call: ast.Call, obj: str, attr: str) -> bool:
         and isinstance(call.func.value, ast.Name)
         and call.func.value.id == obj
     )
+
+
+class _CacheInfo(Protocol):
+    currsize: int
+
+
+class _Cached(Protocol):
+    def cache_clear(self) -> None: ...
+
+    def cache_info(self) -> _CacheInfo: ...
+
+
+# Markers in a cached helper's source that mean its key or value holds walk state.
+_WALK_CACHE_MARKERS = (
+    "ast.",
+    "canonical_tree",
+    "trees_under",
+    "app_trees",
+    "nodes_of",
+    "local_subtree",
+    "local_calls",
+    "parent_map",
+    "_narrow",
+    "_tree_definitions",
+    "tree",
+    "trees",
+)
+_DISCOVERED_CACHES: dict[str, tuple[_Cached, ...]] = {}
+
+
+def _is_walk_cache(value: object) -> bool:
+    """Whether a cached wrapper is a test helper whose source touches walk state."""
+    if not (
+        hasattr(value, "cache_clear") and hasattr(value, "cache_info") and hasattr(value, "cache_parameters")
+    ):
+        return False
+    wrapped = getattr(value, "__wrapped__", None)
+    if wrapped is None:
+        return False
+    try:
+        source = inspect.getsource(wrapped)
+    except (OSError, TypeError):
+        return False
+    return any(marker in source for marker in _WALK_CACHE_MARKERS)
+
+
+def _module_caches(module_name: str, module: object) -> tuple[_Cached, ...]:
+    """The walk-state caches a loaded test module defines, discovered once."""
+    discovered = _DISCOVERED_CACHES.get(module_name)
+    if discovered is None:
+        namespace = getattr(module, "__dict__", {})
+        discovered = tuple(cast(_Cached, value) for value in namespace.values() if _is_walk_cache(value))
+        _DISCOVERED_CACHES[module_name] = discovered
+    return discovered
+
+
+def _loaded_caches() -> list[_Cached]:
+    """Every loaded test-module cache holding walk state, discovered from source."""
+    caches: list[_Cached] = []
+    for module_name, module in list(sys.modules.items()):
+        if module is None or not (module_name == "tests" or module_name.startswith("tests.")):
+            continue
+        caches.extend(_module_caches(module_name, module))
+    return caches
+
+
+def reset_walk_caches() -> None:
+    """One reset door: empty the parse/tree caches and every derived node cache."""
+    from scripts import walk_primitives as door
+
+    door.clear_tree_cache()
+    _NODES_BY_ROOT.clear()
+    _PARENTS_BY_ROOT.clear()
+    _NODES_BY_KIND.clear()
+    for cached in _loaded_caches():
+        cached.cache_clear()
+
+
+def _has_walk_cache_state() -> bool:
+    """Whether the walk caches hold anything right now."""
+    if _PARSE_CACHE or _NODES_BY_ROOT or _PARENTS_BY_ROOT or _NODES_BY_KIND:
+        return True
+    return any(cached.cache_info().currsize for cached in _loaded_caches())
+
+
+from crawlutron.runtime import process_state as _process_state
+
+_process_state.register(__name__, reset_walk_caches, _has_walk_cache_state)
