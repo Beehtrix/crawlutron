@@ -121,7 +121,11 @@ process_state.register(__name__, reset_execute_crawl, _has)
 async def _seed_job_sitemaps(
     job: CrawlJobState, context: JobAdmissionContext, container: EffectContainer, job_store: JobStore
 ) -> None:
-    candidates = await fetch_job_sitemap_candidates(job.root_url, context, container)
+    try:
+        candidates = await fetch_job_sitemap_candidates(job.root_url, context, container)
+    except Exception:
+        logger.warning("sitemap_seed_failed", extra={"job_id": job.job_id})
+        return
     known = await known_for_candidates(job_store, job, candidates, context)
     outcome = await admit_job_links(job, candidates, source_depth=-1, context=context, known=known)
     job.stats["total_discovered"] = job.stats.get("total_discovered", 0) + outcome.accepted
