@@ -17,6 +17,10 @@ from crawlutron.runtime.metrics import MetricsStore
 from crawlutron.storage.coordination_counters import CoordinationCounters
 from crawlutron.storage.migrations import migrate_store
 from crawlutron.storage.migrations.manifest import StoreSchema
+from crawlutron_admit import Count, Duration
+from crawlutron_admit.task_scope import Grace, NamedRegistry, TaskScope
+from tests._assertions import install_to_thread_spy
+from tests._clocks import await_until
 from tests._thread_fanout import run_thread_fanout, run_threads
 
 THREADS = 10
@@ -404,3 +408,82 @@ async def test_concurrent_exposition_never_sees_a_changing_dict() -> None:
         assert record.crawl_requests_total == sum(record.caller_counts.values()), record
     finally:
         sys.setswitchinterval(previous)
+
+
+async def test_repeat_admitted_caller_skips_the_thread_hop(make_counters, monkeypatch) -> None:
+    """A warm caller series is read inline on the loop; only a cold miss pays the hop."""
+    store = MetricsStore(counters=make_counters())
+    await store.observe_crawl(caller_id="warm")
+    seen = install_to_thread_spy(monkeypatch)
+    await store.observe_crawl(caller_id="warm")
+    assert "_record_caller_series" not in seen
+    assert (await store.snapshot()).caller_counts == {"warm": 2.0}
+
+
+async def test_empty_caller_crawl_needs_no_thread_hop(monkeypatch) -> None:
+    """An empty caller id is rejected inline, before any off-loop work."""
+    store = MetricsStore()
+    seen = install_to_thread_spy(monkeypatch)
+    await store.observe_crawl(errors=1, caller_id="")
+    assert seen == []
+    record = await store.snapshot()
+    assert (record.crawl_requests_total, record.crawl_errors_total) == (1.0, 1.0)
+
+
+async def test_repeat_search_caller_skips_the_thread_hop(make_counters, monkeypatch) -> None:
+    """The search family uses the same inline warm-cache read as crawl."""
+    store = MetricsStore(counters=make_counters())
+    await store.observe_search(provider="tavily", caller_id="warm")
+    seen = install_to_thread_spy(monkeypatch)
+    await store.observe_search(provider="tavily", caller_id="warm")
+    assert "_record_caller_series" not in seen
+    assert (await store.snapshot()).search_caller_counts == {"warm": 2.0}
+
+
+class _ParkedStoreCounters(CoordinationCounters):
+    """Parks inside a snapshot while holding the store's DB lock, and records every
+    pending add after it lands (so a blocked add never shows up as recorded)."""
+
+    def __init__(self, db_path: Path) -> None:
+        super().__init__(db_path)
+        self.added: list[str] = []
+        self.snapshot_entered = threading.Event()
+        self.snapshot_release = threading.Event()
+
+    def add_pending(self, name: str, delta: float = 1.0) -> None:
+        super().add_pending(name, delta)
+        self.added.append(name)
+
+    def snapshot(self) -> dict[str, float]:
+        with self._lock:
+            self.snapshot_entered.set()
+            assert self.snapshot_release.wait(timeout=5), "the parked snapshot was never released"
+            return super().snapshot()
+
+
+async def test_blocked_store_snapshot_does_not_stall_the_loop(make_counters) -> None:
+    """A cold source read parked in a snapshot that holds the store's DB lock leaves
+    the loop's own pending add free (kills both holding _write_lock across _source()
+    and making the pending batch wait on the store's DB lock)."""
+    counters = make_counters(_ParkedStoreCounters)
+    store = MetricsStore(counters=counters)
+    registry = NamedRegistry("process:metrics", Count(2), Duration(0.25))
+    async with TaskScope.process(registry=registry, grace=Grace(0.1)) as scope:
+        cold = (await scope.spawn(lambda: store.observe_crawl(caller_id="cold"))).task
+        loop_add = None
+        try:
+            await await_until(counters.snapshot_entered.is_set, "the cold source read never parked")
+            assert not store.write_lock_held(), "the cold _source() read holds the write lock"
+            assert store.series_lock_held(), "the cold source read runs outside the series lock"
+            loop_add = (await scope.spawn(lambda: store.record_throttle())).task
+            await await_until(
+                lambda: "resource_throttle_batches_total" in counters.added,
+                "the loop's pending add waited behind the parked snapshot",
+            )
+            assert not counters.snapshot_release.is_set(), "the snapshot released before the add landed"
+        finally:
+            counters.snapshot_release.set()
+            if loop_add is not None:
+                await loop_add
+            await cold
+    assert (await store.snapshot()).caller_counts == {"cold": 1.0}
