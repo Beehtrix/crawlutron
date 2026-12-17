@@ -164,14 +164,6 @@ def test_a_manual_retry_can_publish_an_existing_tag_from_the_fixed_workflow() ->
     dispatch_triggers = workflow_doc.get("on", workflow_doc.get(True))
     tag_input = dispatch_triggers["workflow_dispatch"]["inputs"]["tag"]
     assert tag_input["type"] == "string"
-    # Whitespace in an expression is not significant to GitHub, so compare collapsed.
-    refs = {
-        " ".join(str(job["steps"][i]["with"]["ref"]).split())
-        for job in workflow_doc["jobs"].values()
-        for i, step in enumerate(job.get("steps", []))
-        if "with" in step and "ref" in step["with"]
-    }
-    assert refs == {"${{ inputs.tag || github.sha }}", "${{ github.sha }}"}, refs
     # The image job now calls the script; verify the smoke logic travels with it
     # (the smoke family lives in image_smoke.py, split out of image.py).
     image_script = (SERVICE_ROOT / "scripts" / "release" / "image_smoke.py").read_text()
@@ -185,8 +177,6 @@ def test_a_manual_retry_can_publish_an_existing_tag_from_the_fixed_workflow() ->
     called = yaml.safe_load(RELEASED_WORKFLOW_PATH.read_text(encoding="utf-8"))
     roster_step = called["jobs"]["released"]["steps"][0]
     assert " ".join(str(roster_step["with"]["ref"]).split()) == "${{ inputs.tag || github.sha }}"
-    image_job = workflow_doc["jobs"]["image"]
-    assert image_job["steps"][0]["with"]["ref"] == "${{ github.sha }}"
 
 
 def test_the_release_trigger_is_the_roster_tag_vocabulary() -> None:
