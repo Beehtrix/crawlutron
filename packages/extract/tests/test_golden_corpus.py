@@ -135,7 +135,7 @@ def test_golden_xlsx_pins_korean_body() -> None:
 
 
 def test_golden_pptx_pins_slide_title() -> None:
-    """PPTX yields the slide title with the slide boundary marker."""
+    """PPTX yields the title and drops the notes slide's slide-number placeholder."""
     result = _extract(
         "49386-null_dates.pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"
     )

@@ -10,6 +10,7 @@ import zipfile
 from collections.abc import Callable, Iterator
 
 from crawlutron_extract.limits import ExtractLimits, apply_caps, empty_result
+from crawlutron_extract.office_notes import notes_member_name
 from crawlutron_extract.pdf_inflate import ZLIB_DAMAGE_ERRORS
 from safe_url.safe_regex import (
     DEFAULT_MATCH_TIMEOUT_SECONDS,
@@ -32,6 +33,8 @@ _WT_PSTYLE_RE = compile_bounded(r'<w:pStyle w:val="([^"]+)"')
 
 #: DrawingML text elements.
 _DRAWING_TEXT_RE = compile_bounded(r"<a:t[^<>]*>([^<]*)</a:t>")
+#: Speaker-notes slide-number placeholder shape, whose field text is not notes.
+_SLD_NUM_PH_RE = compile_bounded(r'<p:ph\b[^<>"]*type="sldNum"')
 
 #: SpreadsheetML inline strings and shared strings.
 _SST_TEXT_RE = compile_bounded(r"<t[^<>]*>([^<]*)</t>")
@@ -286,33 +289,51 @@ def _docx_read(zf: zipfile.ZipFile, flags: list[str], limits: ExtractLimits, bud
     return "\n".join(parts)
 
 
+def _notes_text(notes_xml: bytes) -> str:
+    """Strip a notes slide to its text, dropping slide-number placeholder shapes."""
+    text = notes_xml.decode("utf-8", errors="replace")
+    kept: list[str] = []
+    cursor = 0
+    for start, end, span in _complete_spans(text, "p:sp"):
+        if match_bounded(_SLD_NUM_PH_RE, span.split("<p:txBody", 1)[0]):
+            kept.append(text[cursor:start])
+            cursor = end
+    kept.append(text[cursor:])
+    return _strip_tags("".join(kept).encode("utf-8"))
+
+
 def _pptx_read(zf: zipfile.ZipFile, flags: list[str], limits: ExtractLimits, budget: dict[str, int]):
     """Extract text from every slide, with slide boundaries and speaker notes."""
     text_parts: list[str] = []
     slide_num = 0
     for name in zf.namelist():
-        if name.startswith("ppt/slides/slide") and name.endswith(".xml"):
-            slide_xml = _read_zip_member(zf, name, limits, budget)
-            if slide_xml is None:
-                continue
-            if not _check_no_dtd_or_entities(slide_xml, flags):
+        if not (name.startswith("ppt/slides/slide") and name.endswith(".xml")):
+            continue
+        stem = name.removeprefix("ppt/slides/slide").removesuffix(".xml")
+        if not stem.isdigit():
+            continue
+        slide_xml = _read_zip_member(zf, name, limits, budget)
+        if slide_xml is None:
+            continue
+        if not _check_no_dtd_or_entities(slide_xml, flags):
+            return None
+        slide_text = slide_xml.decode("utf-8", errors="replace")
+        slide_text_content = " ".join(match_bounded(_DRAWING_TEXT_RE, slide_text, op="findall"))
+        notes_name = notes_member_name(name, lambda part: _read_zip_member(zf, part, limits, budget))
+        notes_xml = _read_zip_member(zf, notes_name, limits, budget) if notes_name else None
+        notes_text = ""
+        if notes_xml:
+            if not _check_no_dtd_or_entities(notes_xml, flags):
                 return None
-            slide_text = slide_xml.decode("utf-8", errors="replace")
-            parts = match_bounded(_DRAWING_TEXT_RE, slide_text, op="findall")
-            slide_text_content = " ".join(parts)
-            if slide_text_content:
-                slide_num += 1
-                text_parts.append(f"[Slide {slide_num}]")
-                text_parts.append(slide_text_content)
-            # Speaker notes
-            notes_name = name.replace("/slides/slide", "/slides/notesSlide").replace(".xml", "-notes.xml")
-            notes_xml = _read_zip_member(zf, notes_name, limits, budget)
-            if notes_xml:
-                if not _check_no_dtd_or_entities(notes_xml, flags):
-                    return None
-                notes_text = _strip_tags(notes_xml)
-                if notes_text.strip():
-                    text_parts.append("[Notes] " + notes_text.strip())
+            notes_text = _notes_text(notes_xml).strip()
+        if not slide_text_content and not notes_text:
+            continue
+        slide_num += 1
+        text_parts.append(f"[Slide {slide_num}]")
+        if slide_text_content:
+            text_parts.append(slide_text_content)
+        if notes_text:
+            text_parts.append("[Notes] " + notes_text)
     return "\n".join(text_parts)
 
 
