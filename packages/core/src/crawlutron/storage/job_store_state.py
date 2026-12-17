@@ -17,6 +17,7 @@ from crawlutron.admission.policy import PolicyTier, read_policy
 from crawlutron.admission.policy import stored_policy as _stored_policy
 from crawlutron.models.crawl_policy import CrawlPolicy
 from crawlutron.safety.json_safe import dump_json
+from crawlutron.storage.safe_db import RowWriteRefused, txn_read
 from safe_url.host_policy import HostPolicy
 from safe_url.normalized_url import NormalizedUrl, admit_or_none
 
@@ -342,7 +343,19 @@ def _create_job(
         tier=store.tier,
     )
     with store._lock:
-        store._persist(job, admission=admission)
+        if not store._persist(job, admission=admission):
+            with txn_read(store._conn, owner="job_store.create_refusal"):
+                row = store._conn.execute(
+                    "SELECT deleted_at FROM crawl_jobs WHERE job_id = ?", (job.job_id,)
+                ).fetchone()
+            tombstoned = row is not None and row["deleted_at"] is not None
+            refusal = RowWriteRefused(
+                f"job row {job.job_id!r} is tombstoned; a deleted job cannot be recreated"
+                if tombstoned
+                else f"job row {job.job_id!r} was changed by a concurrent writer; generation fence refused"
+            )
+            refusal.tombstoned = tombstoned
+            raise refusal
     return job
 
 

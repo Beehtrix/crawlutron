@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import sqlite3
+from contextlib import closing
+
+import pytest
 from pydantic import BaseModel
 
 from crawlutron.models.caller_identity import CallerIdentity
@@ -11,6 +16,7 @@ from tests._app_factory import service_app
 from tests._assertions import accepted_crawl
 from tests._async_harnesses import crawl_api as _crawl_api
 from tests._fetcher_factories import make_crawl_payload
+from tests._job_harnesses import make_job_store
 
 _HEADER = "Idempotency-Key"
 
@@ -21,6 +27,18 @@ async def _post_crawl(client, payload, token=None, *, header_name=_HEADER):
     """POST a crawl with an optional request-token header."""
     headers = None if token is None else {header_name: token}
     return await client.post("/v1/crawl", json=payload, headers=headers)
+
+
+def _assert_invalid_state(response, marker: str) -> None:
+    assert response.status_code == 409, response.text
+    assert response.json()["code"] == "invalid_state"
+    assert marker in response.json()["message"]
+
+
+def _parked_core_store(tmp_path, monkeypatch, job_runner):
+    store = make_job_store(tmp_path)
+    monkeypatch.setattr(job_runner, "start_job", lambda *args, **kwargs: None)
+    return store
 
 
 class TestCrawlRetryIdentity:
@@ -54,6 +72,36 @@ class TestCrawlRetryIdentity:
         first = await accepted_crawl(crawl_api.client, crawl_api.payload(async_mode=True))
         second = await accepted_crawl(crawl_api.client, crawl_api.payload(async_mode=True))
         assert first["request_id"] != second["request_id"]
+
+    async def test_retry_after_delete_is_a_typed_conflict(self, crawl_api):
+        payload = crawl_api.payload(async_mode=True)
+        first = await _post_crawl(crawl_api.client, payload, "crawl-retry-deleted")
+        assert first.status_code == 202, first.text
+        request_id = first.json()["request_id"]
+        deleted = await crawl_api.client.delete(f"/v1/jobs/{request_id}")
+        assert deleted.status_code == 200, deleted.text
+
+        retry = await _post_crawl(crawl_api.client, payload, "crawl-retry-deleted")
+
+        _assert_invalid_state(retry, "deleted")
+        store = service_app().state.job_store
+        with closing(sqlite3.connect(store.db_path)) as conn:
+            row = conn.execute("SELECT deleted_at FROM crawl_jobs WHERE job_id = ?", (request_id,)).fetchone()
+        assert row is not None and row[0] is not None, "the delete must have left a tombstone"
+
+    async def test_live_same_token_create_is_a_generation_conflict(self, crawl_api, monkeypatch):
+        payload = crawl_api.payload(async_mode=True)
+        first = await _post_crawl(crawl_api.client, payload, "crawl-live-conflict")
+        assert first.status_code == 202, first.text
+        store = service_app().state.job_store
+
+        async def absent(job_id, owner):
+            return None
+
+        monkeypatch.setattr(store, "astatus_for_caller", absent)
+        retry = await _post_crawl(crawl_api.client, payload, "crawl-live-conflict")
+        _assert_invalid_state(retry, "concurrently")
+        assert "deleted" not in retry.json()["message"]
 
     async def test_empty_token_is_untokened_behavior(self, crawl_api):
         first = await _post_crawl(crawl_api.client, crawl_api.payload(async_mode=True), "")
@@ -130,6 +178,77 @@ class TestJobRetryIdentity:
         first = await self._post_job(crawl_api.client, payload)
         second = await self._post_job(crawl_api.client, payload)
         assert first.json()["job_id"] != second.json()["job_id"]
+
+    async def test_retry_after_delete_is_a_typed_conflict_not_500(self, crawl_api):
+        payload = {"root_url": f"{crawl_api.base}/"}
+        first = await self._post_job(crawl_api.client, payload, "job-retry-deleted")
+        assert first.status_code == 200, first.text
+        job_id = first.json()["job_id"]
+        deleted = await crawl_api.client.delete(f"/v1/jobs/{job_id}")
+        assert deleted.status_code == 200, deleted.text
+
+        retry = await self._post_job(crawl_api.client, payload, "job-retry-deleted")
+        _assert_invalid_state(retry, "deleted")
+
+
+async def test_create_job_core_maps_a_missing_post_create_read_to_not_found(tmp_path, monkeypatch):
+    from crawlutron.config.settings import CrawlerSettings
+    from crawlutron.models.job_create_request import JobCreateRequest
+    from crawlutron.service import job_cores, job_runner
+    from crawlutron.service.errors import JobNotFound
+
+    store = _parked_core_store(tmp_path, monkeypatch, job_runner)
+    try:
+
+        async def missing(job_id):
+            return None
+
+        monkeypatch.setattr(store, "astatus", missing)
+        with pytest.raises(JobNotFound):
+            await job_cores.create_job_core(
+                JobCreateRequest(root_url="http://example.com/"),
+                store,
+                CrawlerSettings.from_mapping({}),
+                asyncio.Event(),
+                CallerIdentity(),
+                concurrency_tracker=None,
+            )
+    finally:
+        store.close()
+
+
+async def test_create_job_core_maps_a_live_generation_conflict_distinctly(tmp_path, monkeypatch):
+    from crawlutron.config.settings import CrawlerSettings
+    from crawlutron.models.crawl_policy import CrawlPolicy
+    from crawlutron.models.job_create_request import JobCreateRequest
+    from crawlutron.service import job_cores, job_runner
+    from crawlutron.service.errors import JobStateConflict
+
+    store = _parked_core_store(tmp_path, monkeypatch, job_runner)
+    try:
+        settings = CrawlerSettings.from_mapping({})
+        payload = JobCreateRequest(root_url="http://example.com/")
+        request_id = derive_request_id("live-token", CallerIdentity(), payload, settings.webhook_secret)
+        await store.acreate("http://example.com/", CrawlPolicy(), owner="", job_id=request_id)
+
+        async def absent(job_id, caller_id):
+            return None
+
+        monkeypatch.setattr(store, "astatus_for_caller", absent)
+        with pytest.raises(JobStateConflict) as conflict:
+            await job_cores.create_job_core(
+                payload,
+                store,
+                settings,
+                asyncio.Event(),
+                CallerIdentity(),
+                concurrency_tracker=None,
+                token="live-token",
+            )
+        assert "concurrently" in conflict.value.message
+        assert "deleted" not in conflict.value.message
+    finally:
+        store.close()
 
 
 def test_openapi_advertises_the_request_token_header():
