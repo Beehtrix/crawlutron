@@ -19,6 +19,7 @@ from fastapi import FastAPI
 from httpx import AsyncClient
 
 from crawlutron.config.settings import CrawlerSettings
+from tests._app_factory import serve_fresh_app
 from tests._app_harnesses import admit_app
 from tests.chokepoint_paths import SAFE_URL_ROOT
 
@@ -148,22 +149,22 @@ class TestRobotsOptIn:
 
         return _fake_loader
 
-    async def _admit_with_robots(self, monkeypatch, admit_settings, *, allowed: bool) -> dict[str, object]:
-        """One shared harness: opt-in check with a scripted robots policy."""
+    async def _admit_with_robots(self, monkeypatch, *, allowed: bool) -> dict[str, object]:
+        """One shared harness: opt-in check over the full app with a scripted robots policy."""
         loader = self._loader_for(allowed=allowed)
         monkeypatch.setattr("crawlutron.service.admit_endpoint.load_robots_rules", loader)
-        async with serve_admit(_admit_app(admit_settings)) as client:
+        async with serve_fresh_app() as (_, client):
             return await _post_admit(client, {"url": "https://example.com/x", "check_robots": True})
 
-    async def test_disallowed_url(self, monkeypatch, admit_settings):
-        body = await self._admit_with_robots(monkeypatch, admit_settings, allowed=False)
+    async def test_disallowed_url(self, monkeypatch):
+        body = await self._admit_with_robots(monkeypatch, allowed=False)
         assert body["admitted"] is False
         assert body["classification"] == "robots_disallowed"
         assert _check(body, "robots") == "robots_disallowed"
         assert body["canonical_url"] == "https://example.com/x"
 
-    async def test_allowed_url_with_robots_check(self, monkeypatch, admit_settings):
-        body = await self._admit_with_robots(monkeypatch, admit_settings, allowed=True)
+    async def test_allowed_url_with_robots_check(self, monkeypatch):
+        body = await self._admit_with_robots(monkeypatch, allowed=True)
         assert body["admitted"] is True
         assert _check(body, "robots") is None
 
@@ -180,8 +181,8 @@ class TestRobotsOptIn:
         assert body["admitted"] is True
         assert calls == []
 
-    async def test_allowed_robots_check_is_a_pass_state(self, monkeypatch, admit_settings):
-        body = await self._admit_with_robots(monkeypatch, admit_settings, allowed=True)
+    async def test_allowed_robots_check_is_a_pass_state(self, monkeypatch):
+        body = await self._admit_with_robots(monkeypatch, allowed=True)
         assert body["check_states"] == {
             "url": "pass",
             "host_policy": "pass",
@@ -189,8 +190,8 @@ class TestRobotsOptIn:
             "robots": "pass",
         }
 
-    async def test_disallowed_robots_check_refuses_the_robots_state(self, monkeypatch, admit_settings):
-        body = await self._admit_with_robots(monkeypatch, admit_settings, allowed=False)
+    async def test_disallowed_robots_check_refuses_the_robots_state(self, monkeypatch):
+        body = await self._admit_with_robots(monkeypatch, allowed=False)
         assert body["check_states"] == {
             "url": "pass",
             "host_policy": "pass",
