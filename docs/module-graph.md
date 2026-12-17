@@ -4,6 +4,7 @@ graph LR
     crawlutron --> safety_egress_context
     admission_admission --> admission_admission_links
     admission_admission --> admission_admission_scope
+    admission_admission --> admission_occupied
     admission_admission --> admission_policy
     admission_admission --> config_settings_cache
     admission_admission --> models_crawl_extraction_method
@@ -17,6 +18,7 @@ graph LR
     admission_admission --> normalized_url
     admission_admission --> scope_match
     admission_admission_links --> admission_admission_scope
+    admission_admission_links --> admission_occupied
     admission_admission_links --> vocabulary_limits
     admission_admission_links --> host_policy
     admission_admission_links --> normalized_url
@@ -32,6 +34,7 @@ graph LR
     admission_credentials --> safety_header_values
     admission_credentials --> host_policy
     admission_credentials --> normalized_url
+    admission_occupied --> normalized_url
     admission_payload_helpers --> admission_policy
     admission_payload_helpers --> models_crawl_request
     admission_payload_helpers --> models_single_url_source_request
@@ -621,6 +624,7 @@ graph LR
     service_errors --> models_json_value
     service_job_batch --> admission_admission
     service_job_batch --> admission_admission_links
+    service_job_batch --> admission_occupied
     service_job_batch --> models_crawl_result
     service_job_batch --> models_crawl_status
     service_job_batch --> models_unified_crawl_result
@@ -659,6 +663,10 @@ graph LR
     service_job_frontier --> focus
     service_job_frontier --> models_crawl_request
     service_job_frontier --> storage_job_store
+    service_job_known --> admission_admission
+    service_job_known --> admission_admission_scope
+    service_job_known --> storage_job_store
+    service_job_known --> normalized_url
     service_job_lease_keeper --> service_job_lifecycle
     service_job_lease_keeper --> storage_safe_db
     service_job_lease_keeper --> task_scope
@@ -686,6 +694,7 @@ graph LR
     service_job_runner --> service_effects
     service_job_runner --> service_job_batch
     service_job_runner --> service_job_frontier
+    service_job_runner --> service_job_known
     service_job_runner --> service_job_lease_keeper
     service_job_runner --> service_job_lifecycle
     service_job_runner --> service_job_liveness

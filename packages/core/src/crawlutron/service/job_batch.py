@@ -12,6 +12,7 @@ from crawlutron.admission.admission import (
     requeue_admitted_pages,
 )
 from crawlutron.admission.admission_links import AdmissionOutcome
+from crawlutron.admission.occupied import OccupiedSet
 from crawlutron.models.crawl_result import EngineCrawlResult
 from crawlutron.models.crawl_status import CrawlStatus
 from crawlutron.models.unified_crawl_result import UnifiedCrawlResult
@@ -37,7 +38,7 @@ async def _entry_result(
     item: EngineCrawlResult | None,
     depth: int,
     context: JobAdmissionContext,
-    known: set[NormalizedUrl],
+    known: set[NormalizedUrl] | OccupiedSet,
 ) -> int:
     if item is None:
         job.results.append(failed_unified_result(identity).model_dump())
@@ -62,7 +63,7 @@ async def _entry_result(
         url_attr = item.normalized_url.raw if item.normalized_url else "<unknown>"
         _logger.warning("link_admission_failed", extra={"url": redact_url(url_attr)})
         admitted = AdmissionOutcome()
-    known |= admitted.known_delta  # unioning the delta copies nothing whole
+    known.update(admitted.known_delta)  # unioning the delta copies nothing whole
     job.stats["total_discovered"] = job.stats.get("total_discovered", 0) + admitted.accepted
     return failed
 
@@ -72,7 +73,7 @@ async def absorb_batch(
     batch: Sequence[FrontierEntry],
     resolved: dict[NormalizedUrl, EngineCrawlResult],
     context: JobAdmissionContext,
-    known: set[NormalizedUrl],
+    known: set[NormalizedUrl] | OccupiedSet,
     *,
     timed_out: bool = False,
 ) -> int:
@@ -115,7 +116,7 @@ async def absorb_batch(
         job.visited.add(identity)
         known.add(identity)
         failed += await _entry_result(job, identity, item, entry.depth, context, known)
-    job.stats["total_crawled"] = len(job.visited)
+    job.stats["total_crawled"] = job.visited_count()
     if failed:
         job.stats["total_failed"] = job.stats.get("total_failed", 0) + failed
     return failed
