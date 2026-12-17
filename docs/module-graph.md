@@ -94,6 +94,7 @@ graph LR
     deployment --> deployment_docker
     deployment --> deployment_errors
     deployment --> address_class
+    deployment --> url_redaction
     deployment_audit --> config_env
     deployment_audit --> config_env_reader_keys
     deployment_audit --> config_policy_file
