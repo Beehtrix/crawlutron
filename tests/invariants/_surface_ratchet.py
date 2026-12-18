@@ -30,7 +30,9 @@ OWNER_PUBLIC_SURFACE_RATCHET = {
     "packages/core/src/crawlutron/config/sidecar.py": (2, 2),
     # RAISED to (7, 6): failed_unified_result is the single failure projection.
     "packages/core/src/crawlutron/service/response_shaping.py": (7, 6),
-    "packages/core/src/crawlutron/service/unified_shaping.py": (7, 7),
+    # #2419: metadata conversion moved to extraction/discovery; the re-export is a binding, not
+    # an entry point, so entry points lowered 7 -> 6 while the public surface stays 7.
+    "packages/core/src/crawlutron/service/unified_shaping.py": (7, 6),
     # #861: the render core moved from api/ to service/; logger is private so
     # surface is two public symbols, both entry points.
     "packages/core/src/crawlutron/service/render.py": (3, 3),
@@ -152,7 +154,9 @@ OWNER_PUBLIC_SURFACE_RATCHET = {
     "packages/extract/src/crawlutron_extract/office.py": (1, 1),
     # #2093: notes_member_name resolves a slide's notes part through its OPC relationship.
     "packages/extract/src/crawlutron_extract/office_notes.py": (1, 1),
-    "packages/extract/src/crawlutron_extract/_extract.py": (2, 1),
+    # #2419: is_html_content_type is the one HTML content-type predicate shared by
+    # extraction dispatch and metadata carrying.
+    "packages/extract/src/crawlutron_extract/_extract.py": (3, 2),
     "packages/extract/src/crawlutron_extract/charset.py": (1, 1),
     # #2223: one `Selectors` carrier, both selection doors, the flag names and the
     # ``;`` conflict marker; the pair is one contract, so callers hand it over as a value.
