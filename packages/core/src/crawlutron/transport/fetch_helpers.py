@@ -18,7 +18,6 @@ from dataclasses import dataclass, field
 from crawlutron.models.http_fetcher import HttpFetcher as HttpFetcher
 from crawlutron.runtime import process_state
 from crawlutron.safety.bounded_ttl import BoundedTTLCache
-from crawlutron.safety.safe_regex import compile_bounded, match_bounded
 from crawlutron.transport.discovery_fetch import fetch_text
 from crawlutron.vocabulary.limits import (
     SITEMAP_CACHE_MAX_ENTRIES,
@@ -34,6 +33,7 @@ from crawlutron_admit import Count, Duration
 from crawlutron_admit.task_scope import Grace, NamedRegistry, ScopeRefused, TaskScope
 from safe_url.host_policy import HostPolicy
 from safe_url.normalized_url import NormalizedUrl
+from safe_url.sitemap_tags import iter_lastmod_bodies, iter_loc_bodies
 
 logger = logging.getLogger(__name__)
 
@@ -114,9 +114,6 @@ SITEMAP_CACHE: BoundedTTLCache[SitemapCacheKey, tuple[list, str | None, str | No
 )
 
 
-_LOC_PATTERN = compile_bounded(r"(?i)<loc>\s*([^<\s]+)\s*</loc>")
-_LASTMOD_PATTERN = compile_bounded(r"(?i)<lastmod>([^<]+)</lastmod>")
-
 # Body size past which the lastmod association runs in a worker thread.
 _COLLECT_OFFLOAD_MIN_BYTES = 262_144
 
@@ -160,12 +157,8 @@ def _collect_page_entries(
 
     Matched by byte offsets so wrapped and bare entry shapes both parse; the
     ascending lastmod offsets bisect in, keeping large sitemaps linear."""
-    loc_items = [
-        (m.start(), html.unescape(m.group(1))) for m in match_bounded(_LOC_PATTERN, text, op="finditer")
-    ]
-    lastmod_items = [
-        (m.start(), m.group(1).strip()) for m in match_bounded(_LASTMOD_PATTERN, text, op="finditer")
-    ]
+    loc_items = [(pos, html.unescape(body)) for pos, body in iter_loc_bodies(text)]
+    lastmod_items = [(pos, body.strip()) for pos, body in iter_lastmod_bodies(text)]
     # finditer yields ascending offsets, so these positions are already sorted.
     lastmod_positions = [pos for pos, _ in lastmod_items]
     text_end = len(text)
@@ -289,7 +282,7 @@ _INFLIGHT_SITEMAP: dict[SitemapCacheKey, asyncio.Task[set]] = {}
 def _scan_sitemap_text(text: str) -> tuple[list[str], str]:
     """(locs, lowered) for one sitemap body -- the loop-blocking scan that
     large bodies offload."""
-    return [html.unescape(loc) for loc in match_bounded(_LOC_PATTERN, text, op="findall")], text.lower()
+    return [html.unescape(body) for _, body in iter_loc_bodies(text)], text.lower()
 
 
 def _cache_walk_result(

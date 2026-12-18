@@ -2,9 +2,12 @@
 
 import asyncio
 
+import pytest
+
 from crawlutron.transport.fetch_helpers import SITEMAP_CACHE, fetch_sitemap_urls
 from safe_url.normalized_url import NormalizedUrl
-from tests._assertions import install_to_thread_spy
+from safe_url.safe_regex import RegexTimeout
+from tests._assertions import install_bounded_door_guard, install_to_thread_spy
 from tests._fetch_doubles import FetcherDouble, make_fetch
 from tests._policy_factories import UNRESTRICTED_HOST_POLICY, canonical
 
@@ -200,3 +203,98 @@ async def test_lastmod_empty_still_no_match():
     body = "<url><loc>http://x.test/a</loc><lastmod></lastmod></url>"
     pairs = await _walk(body, 10)
     assert pairs == {("http://x.test/a", None)}
+
+
+async def test_large_sitemap_pairs_never_hit_the_bounded_regex_door(monkeypatch):
+    """20,000 entries scan linearly even when the bounded door refuses every call."""
+    calls = install_bounded_door_guard(monkeypatch)
+    entries = _entries(20_000)
+    pairs = await _walk(entries, 30_000)
+    expected = {(f"http://x.test/p{i}", f"2024-06-0{1 + i % 3}T00:00:00Z") for i in range(20_000)}
+    assert pairs == expected
+    assert len(pairs) == 20_000
+    assert calls == [], f"bounded regex door was called: {calls}"
+
+
+async def test_large_sitemapindex_scan_never_calls_the_bounded_regex_door(monkeypatch):
+    """A large index body scans linearly without the bounded-regex door."""
+    calls = install_bounded_door_guard(monkeypatch)
+    body = _sitemapindex(_entries(20_000))
+    pairs = await _walk(body, 4)
+    assert pairs == set()
+    assert calls == [], f"bounded regex door was called: {calls}"
+
+
+async def test_linear_loc_scan_matches_regex_semantics_on_tricky_inputs():
+    """Case-insensitive tags, entities, whitespace trims, ordering and refusals."""
+    body = (
+        "<urlset>"
+        "<LOC>\n\t http://x.test/a&amp;b=1 \r\n</LOC>"
+        "<loc>http://x.test/café</loc>"
+        "<loc>http://x.test/bad space</loc>"
+        "<LoC><loc>http://x.test/nested</loc></LoC>"
+        "<loc>http://x.test/no-close"
+        "<url><loc>"
+        "<loc>   "
+        "<loc>http://x.test/x<"
+        "<loc>http://x.test/trailing   "
+        "</urlset>"
+    )
+    pairs = await _walk(body, 10)
+    assert {url for url, _ in pairs} == {
+        canonical("http://x.test/a&b=1").raw,
+        canonical("http://x.test/café").raw,
+        canonical("http://x.test/nested").raw,
+    }, pairs
+
+
+async def test_linear_scans_match_regex_casefold_and_whitespace_semantics():
+    """Long s folds in a tag as ``(?i)`` did; C0 separators are not ``\\s``."""
+    body = (
+        "<url><loc>http://x.test/a</loc><la\u017ftmod>2024-06-01</la\u017ftmod></url>"
+        "<url><loc>http://x.test/control\x1c</loc></url>"
+    )
+    pairs = await _walk(body, 10)
+    assert pairs == {("http://x.test/a", "2024-06-01")}, pairs
+
+
+def test_bounded_door_guard_bites_direct_and_aliased_calls(monkeypatch):
+    """The guard is not hollow: an alias and a direct call both raise."""
+    import types
+
+    import safe_url.safe_regex as safe_regex
+
+    probe = types.ModuleType("crawlutron._guard_probe")
+    pattern = safe_regex.compile_bounded("<loc>")
+    vars(probe)["door"] = safe_regex.match_bounded
+    calls = install_bounded_door_guard(monkeypatch, extra_modules=(probe,))
+    with pytest.raises(RegexTimeout):
+        vars(probe)["door"](pattern)
+    with pytest.raises(RegexTimeout):
+        safe_regex.match_bounded(pattern)
+    with pytest.raises(RegexTimeout):
+        safe_regex.compile_bounded("<loc>")
+    assert len(calls) == 3
+
+
+async def test_linear_lastmod_pairs_match_regex_semantics_on_tricky_inputs():
+    """Case-insensitive tags, stripped padding, multiline bodies, span pairing."""
+    body = (
+        "<lastmod>orphan</lastmod>"
+        "<url><loc>http://x.test/a</loc><LASTmod> 2024-06-01 </LASTmod></url>"
+        "<url><loc>http://x.test/b</loc><lastmod></lastmod></url>"
+        "<url><loc>http://x.test/c</loc><lastmod>   </lastmod></url>"
+        "<url><loc>http://x.test/d</loc><lastmod>line1\nline2</lastmod></url>"
+        "<url><loc>http://x.test/e</loc><lastmod>first</lastmod><lastmod>second</lastmod></url>"
+        "<url><loc>http://x.test/f</loc><lastmod>2024-06-06</lastmod></url>"
+    )
+    result = await _walk(body, 10)
+    expected = {
+        ("http://x.test/a", "2024-06-01"),
+        ("http://x.test/b", None),
+        ("http://x.test/c", ""),
+        ("http://x.test/d", "line1\nline2"),
+        ("http://x.test/e", "first"),
+        ("http://x.test/f", "2024-06-06"),
+    }
+    assert result == expected, result
