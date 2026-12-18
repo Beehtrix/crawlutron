@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import resource
+import sys
 import types
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,6 +16,12 @@ import crawlutron.runtime.resource_budget as rb
 from crawlutron.runtime import process_state
 
 GIB = 1024**3
+
+
+def pin_peak_rss(monkeypatch: pytest.MonkeyPatch, peak_bytes: int) -> None:
+    """Pin ``ru_maxrss`` (bytes on macOS, KiB elsewhere) without allocating real memory."""
+    ru_maxrss = peak_bytes if sys.platform == "darwin" else peak_bytes // 1024
+    monkeypatch.setattr(resource, "getrusage", lambda _who: SimpleNamespace(ru_maxrss=ru_maxrss))
 
 
 @dataclass(frozen=True)
