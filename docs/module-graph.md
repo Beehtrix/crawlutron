@@ -467,6 +467,7 @@ graph LR
     orchestration_request_pipeline --> orchestration_crawl_robots
     orchestration_request_pipeline --> orchestration_recursive
     orchestration_request_pipeline --> orchestration_resource_governor
+    orchestration_request_pipeline --> orchestration_sitemap_seed_filter
     orchestration_request_pipeline --> orchestration_strategy_chain
     orchestration_request_pipeline --> runtime_pressure_sizing
     orchestration_request_pipeline --> runtime_resource_budget
@@ -489,6 +490,8 @@ graph LR
     orchestration_resource_governor --> vocabulary_limits
     orchestration_resource_governor --> sensing_pressure_gates
     orchestration_resource_governor --> sensing_pressure_memory
+    orchestration_sitemap_seed_filter --> normalized_url
+    orchestration_sitemap_seed_filter --> url_redaction
     orchestration_strategy_chain --> models_cooldown_diagnostics
     orchestration_strategy_chain --> models_crawl_strategy
     orchestration_strategy_chain --> models_taxonomy
@@ -1191,6 +1194,7 @@ graph LR
     transport_browser_pool --> models_taxonomy
     transport_browser_pool --> runtime_pool
     transport_browser_pool --> runtime_pressure_sizing
+    transport_browser_pool --> runtime_process_state
     transport_browser_pool --> runtime_resource_budget
     transport_browser_pool --> runtime_resource_lifecycle
     transport_browser_pool --> transport_browser
@@ -1231,6 +1235,7 @@ graph LR
     transport_cache --> runtime_process_state
     transport_cache --> transport_freshness
     transport_cache_control --> _time
+    transport_cffi_transport --> runtime_process_state
     transport_cffi_transport --> runtime_resource_lifecycle
     transport_cffi_transport --> safety_bounded_io
     transport_cffi_transport --> transport_http_client_pool
@@ -1289,6 +1294,7 @@ graph LR
     transport_cookie_jar --> transport_cookie_records
     transport_cookie_jar --> transport_cookie_store
     transport_cookie_jar --> transport_header_carrier
+    transport_cookie_jar --> address_class
     transport_cookie_jar --> normalized_url
     transport_cookie_jar --> registrable_domain
     transport_cookie_jar --> url_redaction
@@ -1317,6 +1323,7 @@ graph LR
     transport_driver_pages --> transport_driver_config
     transport_driver_pages --> transport_render_page
     transport_driver_pages --> transport_timeouts
+    transport_egress_proxy --> safety_header_authority
     transport_egress_proxy --> transport_pinned_dns
     transport_egress_proxy --> process_state
     transport_egress_proxy_runtime --> config_settings_cache

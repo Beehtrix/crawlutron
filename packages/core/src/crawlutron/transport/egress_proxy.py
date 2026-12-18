@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import cast
 from urllib.parse import urlsplit
 
+from crawlutron.safety.header_authority import PROXY_FORWARD_STRIP_PREFIXES
 from crawlutron.transport.pinned_dns import bounded_thread_resolve, resolve_and_pin_host
 from safe_url import HostPolicy, NormalizedUrl, is_loopback_bind, process_state
 
@@ -208,13 +209,13 @@ async def _relay(
 
 
 def _with_logical_host(raw: bytes, host: str, port: int, scheme: str) -> bytes:
-    """Rewrite only the Host header; every other caller header rides verbatim."""
-    default = 80 if scheme == "http" else 443
-    value = host if port == default else f"{host}:{port}"
+    """Rewrite Host and drop proxy hop headers; other caller headers ride verbatim."""
+    value = host if port == (80 if scheme == "http" else 443) else f"{host}:{port}"
     lines = [line for line in raw.split(b"\r\n") if line]
     kept = [
         f"Host: {value}\r\n".encode("ascii") if line.lower().startswith(b"host:") else line + b"\r\n"
         for line in lines
+        if not line.lower().startswith(PROXY_FORWARD_STRIP_PREFIXES)
     ]
     if not any(line.lower().startswith(b"host:") for line in lines):
         kept.insert(0, f"Host: {value}\r\n".encode("ascii"))
@@ -249,7 +250,7 @@ async def _forward(
 ) -> None:
     """Absolute-form HTTP hop: admit the authority, then relay with Host logical."""
     parts = urlsplit(target)
-    if parts.scheme not in {"http", "https"} or not parts.netloc:
+    if parts.scheme != "http" or not parts.netloc:
         await _refuse(writer, 400, "Bad-Request")
         return
     admitted = await _admit_and_dial(parts.netloc, writer, policy, dial, parts.scheme, "HTTP")

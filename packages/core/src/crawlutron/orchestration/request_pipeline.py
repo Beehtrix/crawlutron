@@ -25,6 +25,7 @@ from crawlutron.orchestration.admission_stall import spill_result, undispatched_
 from crawlutron.orchestration.crawl_robots import load_crawl_robots, robots_disallowed_result
 from crawlutron.orchestration.recursive import run_recursive_crawl
 from crawlutron.orchestration.resource_governor import ResourceGovernor
+from crawlutron.orchestration.sitemap_seed_filter import fresh_sitemap_seeds
 from crawlutron.orchestration.strategy_chain import execute_crawl_chain
 from crawlutron.runtime.pressure_sizing import (
     derive_browser_pool_size,
@@ -221,34 +222,40 @@ async def _seeds_for_job(state: PipelineState, job: CrawlTask) -> list[Normalize
     sitemap_url = admit_or_none(f"{job.normalized_url.origin}/sitemap.xml", policy=state.host_policy)
     if sitemap_url is None:
         return []
-    found = await fetch_sitemap_urls(
-        state.fetcher,
-        sitemap_url,
-        state.policy.limits.timeout_seconds,
-        host_policy=state.host_policy,
-    )
-    candidates = normalize_sitemap_candidates(
-        found,
-        scope=state.scope,
-        decisions=state.decisions,
-    )
-    fresh = (
-        await asyncio.to_thread(
-            state.dependencies.fresh_seeds,
-            candidates,
-            _resolved_content_cache(state),
-            state.policy,
-            settings=state.settings,
+    try:
+        found = await fetch_sitemap_urls(
+            state.fetcher,
+            sitemap_url,
+            state.policy.limits.timeout_seconds,
+            host_policy=state.host_policy,
         )
-        if candidates
-        else set()
-    )
+        candidates = normalize_sitemap_candidates(
+            found,
+            scope=state.scope,
+            decisions=state.decisions,
+        )
+    except Exception:
+        _logger.warning("sitemap_seed_fetch_failed", extra={"job": job.index})
+        return []
+    if not candidates:
+        return []
+    fresh = await fresh_sitemap_seeds(candidates, _resolved_content_cache(state), state, job.index)
     return [url for url, _lastmod in candidates if url not in fresh]
 
 
 async def _sitemap_seed_urls(state: PipelineState) -> list[NormalizedUrl]:
-    per_job = await asyncio.gather(*[_seeds_for_job(state, job) for job in state.jobs])
-    return [seed for seeds in per_job for seed in seeds]
+    per_job = await asyncio.gather(
+        *[_seeds_for_job(state, job) for job in state.jobs], return_exceptions=True
+    )
+    seeds: list[NormalizedUrl] = []
+    for result in per_job:
+        if isinstance(result, Exception):
+            _logger.warning("sitemap_seed_job_failed")
+        elif isinstance(result, BaseException):
+            raise result
+        else:
+            seeds.extend(result)
+    return seeds
 
 
 async def _worker(state: PipelineState, job: CrawlTask) -> EngineCrawlResult:

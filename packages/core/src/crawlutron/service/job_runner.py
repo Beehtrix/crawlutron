@@ -7,11 +7,7 @@ import logging
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Final, cast
 
-from crawlutron.admission.admission import (
-    JobAdmissionContext,
-    admit_job_links,
-    fetch_job_sitemap_candidates,
-)
+from crawlutron.admission.admission import JobAdmissionContext, admit_job_links, fetch_job_sitemap_candidates
 from crawlutron.admission.occupied import OccupiedSet
 from crawlutron.config.settings import CrawlerSettings
 from crawlutron.models.crawl_request import CrawlRequest
@@ -123,7 +119,11 @@ process_state.register(__name__, reset_execute_crawl, _has)
 async def _seed_job_sitemaps(
     job: CrawlJobState, context: JobAdmissionContext, container: EffectContainer, job_store: JobStore
 ) -> None:
-    candidates = await fetch_job_sitemap_candidates(job.root_url, context, container)
+    try:
+        candidates = await fetch_job_sitemap_candidates(job.root_url, context, container)
+    except Exception:
+        logger.warning("sitemap_seed_failed", extra={"job_id": job.job_id})
+        return
     known = await known_for_candidates(job_store, job, candidates, context)
     decisions = PolicyDecisionLog.from_manifest(job.policy_manifest)
     outcome = await admit_job_links(

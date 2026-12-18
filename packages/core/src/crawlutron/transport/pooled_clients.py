@@ -14,7 +14,7 @@ import httpx
 
 from crawlutron.config.pool_sizing import http_pool_limits
 from crawlutron.runtime import process_state
-from crawlutron.runtime.resource_lifecycle import DeferredClose
+from crawlutron.runtime.resource_lifecycle import DeferredClose, record_declined_close
 from crawlutron.transport.egress_proxy_runtime import (
     egress_proxy_url,
     has_egress_proxy,
@@ -405,7 +405,22 @@ def bind_to_running_loop[T](client: T) -> T:
     return client
 
 
-_SUPERSEDED_CLOSE: DeferredClose[PooledClient] = DeferredClose(aclose=safe_aclose)
+def _record_superseded_close_evicted(client: PooledClient) -> None:
+    """Record a superseded client close displaced by the bounded owner."""
+    record_declined_close("superseded_close_evicted", type(client).__name__)
+
+
+def _record_superseded_close_abandoned(client: PooledClient) -> None:
+    """Record a superseded client close released unsettled past the ceiling."""
+    record_declined_close("superseded_close_abandoned", type(client).__name__)
+
+
+_SUPERSEDED_CLOSE: DeferredClose[PooledClient] = DeferredClose(
+    aclose=safe_aclose,
+    max_pending=PENDING_CLIENT_CLOSE_MAX,
+    on_evict=_record_superseded_close_evicted,
+    on_abandon=_record_superseded_close_abandoned,
+)
 
 T = TypeVar("T")
 
@@ -439,6 +454,7 @@ def _reset() -> None:
         else:
             close_on_fresh_loop(drain_pending_client_closes)
     clear_pending_client_closes()
+    _SUPERSEDED_CLOSE.cancel_and_settle()
 
 
 def http_singleton() -> LoopBoundPooledClient:
@@ -447,8 +463,9 @@ def http_singleton() -> LoopBoundPooledClient:
 
 
 def _has() -> bool:
-    """Whether a lazily-created client, a queued close, or a proxy is still held."""
-    return _DEFAULT_HTTP_CLIENT is not None or bool(PENDING_CLIENT_CLOSE) or has_egress_proxy()
+    """Whether a client, queued close, superseded close, or proxy is still held."""
+    held = _DEFAULT_HTTP_CLIENT is not None or bool(PENDING_CLIENT_CLOSE) or has_egress_proxy()
+    return held or _SUPERSEDED_CLOSE.pending_count > 0
 
 
 process_state.register(__name__, _reset, _has)
