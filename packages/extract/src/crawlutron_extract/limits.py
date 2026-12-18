@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 __all__ = [
+    "CappedText",
     "ExtractLimits",
     "RICH_TEXT_FLOOR",
     "apply_caps",
@@ -58,6 +59,8 @@ class ExtractLimits:
     max_tables: int = 50
     max_table_rows: int = 1_000
     max_table_cols: int = 100
+    max_table_cell_chars: int = 10_000
+    max_table_chars: int = 200_000
     max_input_bytes: int = 50_000_000
     max_dom_nodes: int = 50_000
     # Depth ceiling for both openers: DOMBuilder's node stack and the streaming pass (#1671).
@@ -92,6 +95,77 @@ def cap_attr(value: str, limits: ExtractLimits) -> str:
     an attribute past the documented ceiling.
     """
     return value[: limits.max_attr_chars] if len(value) > limits.max_attr_chars else value
+
+
+_SCAN_WINDOW = 4096
+
+
+class CappedText:
+    """Streams collapsed text into a capped buffer with exact split-join semantics."""
+
+    def __init__(self, cap: int) -> None:
+        self._cap = cap
+        self._parts: list[str] = []
+        self._length = 0
+        self._last_ws = False
+        self._has_token = False
+        self.capped = False
+
+    def append(self, text: str) -> None:
+        """Consume one chunk lazily in bounded windows, stopping at the cap."""
+        if self.capped or not text:
+            return
+        n = len(text)
+        remaining = self._cap - self._length
+        first_sep = self._has_token and (self._last_ws or text[0].isspace())
+        pieces: list[str] = []
+        overflow = False
+        saw_token = False
+        pos = 0
+        while pos < n:
+            window = text[pos : pos + _SCAN_WINDOW]
+            tokens = window.split()
+            if tokens:
+                piece = " ".join(tokens)
+                if not saw_token:
+                    prefix = " " if first_sep else ""
+                elif pos > 0 and not text[pos - 1].isspace() and not window[0].isspace():
+                    prefix = ""
+                else:
+                    prefix = " "
+                total = len(prefix) + len(piece)
+                if total > remaining:
+                    if remaining > 0:
+                        if prefix:
+                            pieces.append(" ")
+                            remaining -= 1
+                        if remaining > 0:
+                            pieces.append(piece[:remaining])
+                    overflow = True
+                    saw_token = True
+                    break
+                if prefix:
+                    pieces.append(prefix)
+                pieces.append(piece)
+                remaining -= total
+                saw_token = True
+            pos += _SCAN_WINDOW
+        if not saw_token:
+            self._last_ws = True
+            return
+        if pieces:
+            joined = "".join(pieces)
+            if joined:
+                self._parts.append(joined)
+                self._length += len(joined)
+        self._has_token = True
+        if overflow:
+            self.capped = True
+        else:
+            self._last_ws = text[-1].isspace()
+
+    def result(self) -> str:
+        return "".join(self._parts)
 
 
 def apply_caps(

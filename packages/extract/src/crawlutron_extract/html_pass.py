@@ -13,7 +13,7 @@ from crawlutron_extract.html_forms_frames import FormFrameCollector
 from crawlutron_extract.html_links import LinkCollector
 from crawlutron_extract.html_meta import MetadataCollector
 from crawlutron_extract.html_refused import RefusedFrames
-from crawlutron_extract.html_tables import TableCollector
+from crawlutron_extract.html_tables import TableBudget, TableCollector
 from crawlutron_extract.html_text import TextSink
 from crawlutron_extract.limits import ExtractLimits, depth_exceeded
 from safe_url import HostPolicy, NormalizedUrl, admit_or_none
@@ -21,6 +21,8 @@ from safe_url.url_redaction import mask_urls_for_display, redacted_marker
 
 __all__ = ["extract_html", "is_boilerplate"]
 
+#: Upper bound on every ``feed`` slice so no single handle_data chunk is huge.
+_FEED_WINDOW = 65_536
 _BOILERPLATE_TAGS = frozenset({"nav", "aside", "footer", "script", "style"})
 #: A raw-text element's body is code or CSS, never prose: it is withheld at any depth.
 _RAW_TEXT_TAGS = frozenset({"script", "style"})
@@ -89,8 +91,58 @@ def _carried_srcdoc(srcdoc: str, flags: list[str]) -> str:
     return mask_urls_for_display(srcdoc, keep_fragment=True)
 
 
-class _HTMLExtractor(html_parser.HTMLParser):
-    def __init__(self, limits, base_url=None, policy=None, _srcdoc_depth=0) -> None:
+def _run_nested(extractor, srcdoc: str) -> _HtmlResult:
+    """Parse one srcdoc document sharing the parent's table budget."""
+    nested = _HTMLExtractor(
+        extractor._limits,
+        base_url=extractor._base_url._raw if extractor._base_url is not None else None,
+        policy=extractor._policy,
+        _srcdoc_depth=extractor._srcdoc_depth,
+        _table_budget=extractor._table_budget,
+    )
+    nested.feed(srcdoc)
+    nested.close()
+    return nested.result()
+
+
+def _merge_tables(target: list[list[list[str]]], tables: list[list[list[str]]]) -> None:
+    """Append the nested tables already admitted by the shared budget."""
+    for table in tables:
+        target.append(table)
+
+
+def _merge_flags(target: list[str], flags: list[str]) -> None:
+    """Append nested flags once each, preserving first-seen order."""
+    for flag in flags:
+        if flag not in target:
+            target.append(flag)
+
+
+def _cap_tables(
+    tables: list[list[list[str]]], limit: int, table_flags: int, truncated: bool
+) -> tuple[list[list[list[str]]], int, bool]:
+    """Slice any merged tables past max_tables and mark table_capped/truncated."""
+    if len(tables) > limit:
+        return tables[:limit], table_flags | 8, True
+    return tables, table_flags, truncated
+
+
+def _strip_nul(data: str) -> str:
+    """Remove NUL characters without copying a chunk that has none."""
+    if "\x00" in data:
+        return data.replace("\x00", "")
+    return data
+
+
+class _BoundedFeed(html_parser.HTMLParser):
+    def feed(self, data: str) -> None:
+        """Feed input in bounded windows so every handle_data chunk stays capped."""
+        for start in range(0, len(data), _FEED_WINDOW):
+            super().feed(data[start : start + _FEED_WINDOW])
+
+
+class _HTMLExtractor(_BoundedFeed):
+    def __init__(self, limits, base_url=None, policy=None, _srcdoc_depth=0, _table_budget=None) -> None:
         super().__init__(convert_charrefs=True)
         self._limits = limits
         self._open_by_tag: dict[str, list[dict]] = {}
@@ -106,14 +158,17 @@ class _HTMLExtractor(html_parser.HTMLParser):
                 self._base_url = admit_or_none(base_url, policy=policy)
             except ValueError:
                 pass
-        self._meta = MetadataCollector(self._base_url)
+        self._meta = MetadataCollector(self._base_url, limits)
         self._links = LinkCollector(limits, policy)
         self._links.set_base_url(self._base_url)
-        self._tables = TableCollector(limits)
+        self._table_budget = (
+            TableBudget(limits.max_table_chars, limits.max_tables) if _table_budget is None else _table_budget
+        )
+        self._tables = TableCollector(limits, self._table_budget)
         self._nested_tables: list = []
         self._nested_flags: list[str] = []
         self._forms_frames = FormFrameCollector(limits)
-        self._text = TextSink(self._links)
+        self._text = TextSink(self._links, limits)
         self._srcdoc_depth = _srcdoc_depth
         self._srcdoc_refused = False
         self._depth_refused = False
@@ -191,17 +246,9 @@ class _HTMLExtractor(html_parser.HTMLParser):
     def _handle_frame_start(self, attrs: dict[str, str]) -> None:
         srcdoc = attrs.get("srcdoc", "")
         carried: str | None = None
-        if srcdoc and self._srcdoc_depth < 5:
+        if srcdoc and self._srcdoc_depth < 5 and not self._forms_frames.frames_full:
             self._srcdoc_depth += 1
-            nested = _HTMLExtractor(
-                self._limits,
-                base_url=self._base_url._raw if self._base_url is not None else None,
-                policy=self._policy,
-                _srcdoc_depth=self._srcdoc_depth,
-            )
-            nested.feed(srcdoc)
-            nested.close()
-            nr = nested.result()
+            nr = _run_nested(self, srcdoc)
             self._text.append_text(nr["text"])
             self._text.append_md(nr["markdown"])
             for link in nr["links"]:
@@ -209,8 +256,8 @@ class _HTMLExtractor(html_parser.HTMLParser):
             self._links.add_links_refused(nr["links_refused"])
             self._forms_frames.add_frames(nr["frames"])
             self._forms_frames.add_forms(nr["forms"])
-            self._nested_tables.extend(nr["tables"])
-            self._nested_flags.extend(nr["flags"])
+            _merge_tables(self._nested_tables, nr["tables"])
+            _merge_flags(self._nested_flags, nr["flags"])
             self._meta.merge_metadata(nr["metadata"])
             if nr["truncated"]:
                 self._truncated = True
@@ -219,7 +266,7 @@ class _HTMLExtractor(html_parser.HTMLParser):
                 self._srcdoc_refused = True
             carried = _carried_srcdoc(srcdoc, nr["flags"])
             self._srcdoc_depth -= 1
-        elif srcdoc:
+        elif srcdoc and not self._forms_frames.frames_full:
             self._truncated = True
             self._srcdoc_refused = True
             carried = redacted_marker()
@@ -319,18 +366,12 @@ class _HTMLExtractor(html_parser.HTMLParser):
                 break
         return closed
 
-    def _end_secret_body(self) -> None:
-        """Close any suppression still open at document end, and set the flag that reports it."""
-        if self._secret_text_depth:
-            self._secret_text_unclosed = True
-        self._secret_text_depth = 0
-
     def handle_data(self, data) -> None:
         if self._secret_text_depth:
             return
         self._meta.handle_data(data)
         self._links.handle_data(data)
-        data = data.replace("\x00", "")
+        data = _strip_nul(data)
         if self._raw_text_depth:
             # Code and CSS bodies never become prose, but meta/links already saw them.
             return
@@ -364,22 +405,37 @@ class _HTMLExtractor(html_parser.HTMLParser):
             flags.append("nested_table_flattened")
         if table_flags & 2:
             flags.append("table_grid_degraded")
+        if table_flags & 16:
+            flags.append("table_rows_capped")
+        if table_flags & 4:
+            flags.append("table_cell_capped")
+        if table_flags & 8:
+            flags.append("table_capped")
+        if table_flags & 32:
+            flags.append("table_cols_capped")
         flags.extend(flag for flag in self._nested_flags if flag not in flags)
         return flags
 
     def result(self) -> _HtmlResult:
-        self._end_secret_body()
-        text, markdown, title = self._text.result()
-        if title:
-            self._meta.set_title(title)
+        if self._secret_text_depth:
+            self._secret_text_unclosed = True
+        self._secret_text_depth = 0
+        text, markdown = self._text.result()
         tables, _, table_flags, tables_truncated = self._tables.result()
-        tables = tables + self._nested_tables
+        tables, table_flags, tables_truncated = _cap_tables(
+            tables + self._nested_tables, self._limits.max_tables, table_flags, tables_truncated
+        )
         forms, frames = self._forms_frames.result()
         links, links_refused = self._links.result()
         metadata = self._meta.result()
         forms_capped = self._forms_frames.forms_capped
         fields_capped = self._forms_frames.fields_capped
         frames_capped = self._forms_frames.frames_capped
+        remaining_markdown = max(0, self._limits.max_markdown_chars - len(markdown))
+        markdown = markdown + self._tables.markdown(remaining_markdown)
+        markdown_capped = self._text.markdown_capped or self._tables.markdown_capped
+        text_capped = self._text.text_capped
+        title_capped = self._meta.title_capped
         truncated = (
             self._truncated
             or self._srcdoc_refused
@@ -388,19 +444,23 @@ class _HTMLExtractor(html_parser.HTMLParser):
             or forms_capped
             or fields_capped
             or frames_capped
+            or text_capped
+            or markdown_capped
+            or title_capped
+            or self._meta.metadata_capped
         )
-        markdown = markdown + self._tables.markdown()
         flags = self._flags(forms_capped, fields_capped, frames_capped, table_flags)
-        if len(text) > self._limits.max_text_chars:
-            text = text[: self._limits.max_text_chars]
-            truncated = True
-        if len(markdown) > self._limits.max_markdown_chars:
-            markdown = markdown[: self._limits.max_markdown_chars]
-            truncated = True
+        if text_capped and "text_capped" not in flags:
+            flags.append("text_capped")
+        if markdown_capped and "markdown_capped" not in flags:
             flags.append("markdown_capped")
+        if title_capped and "title_capped" not in flags:
+            flags.append("title_capped")
+        if self._meta.metadata_capped and "metadata_capped" not in flags:
+            flags.append("metadata_capped")
         return {
             "text": text,
-            "markdown": markdown[: self._limits.max_markdown_chars],
+            "markdown": markdown,
             "metadata": metadata,
             "links": links,
             "frames": frames,
