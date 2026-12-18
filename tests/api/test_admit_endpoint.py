@@ -19,6 +19,7 @@ from fastapi import FastAPI
 from httpx import AsyncClient
 
 from crawlutron.config.settings import CrawlerSettings
+from tests._app_factory import serve_fresh_app
 from tests._app_harnesses import admit_app
 from tests.chokepoint_paths import SAFE_URL_ROOT
 
@@ -160,7 +161,7 @@ class TestRobotsOptIn:
         """One shared harness: opt-in check with a scripted robots policy."""
         loader = self._loader_for(allowed=allowed, truncated=truncated)
         monkeypatch.setattr("crawlutron.service.admit_endpoint.load_robots_rules", loader)
-        async with serve_admit(_admit_app(admit_settings)) as client:
+        async with serve_fresh_app(admit_settings) as (_, client):
             return await _post_admit(client, {"url": "https://example.com/x", "check_robots": check_robots})
 
     async def test_disallowed_url(self, monkeypatch, admit_settings):
