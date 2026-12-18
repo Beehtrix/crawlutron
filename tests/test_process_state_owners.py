@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import ast
 import importlib
+from collections.abc import Callable
+from typing import cast
 
 import pytest
 
@@ -355,3 +357,133 @@ def test_one_registration_is_enough_to_let_the_sweep_run() -> None:
         leaf._Entries.clear()
         leaf._Entries.update(saved)
     assert calls == ["only"], f"the sweep ran {calls}, not the single registration"
+
+
+def test_scoped_sweep_spares_session_owner_and_full_sweep_clears_it() -> None:
+    """Kills M2, M3, M4 and M9: scope filtering, default selection, full reach and visibility."""
+    session = {"warm": True}
+    scoped = {"warm": True}
+    process_state.reset_all_process_state()
+    process_state.register("test-fake-session", session.clear, lambda: bool(session), per_test=False)
+    process_state.register("test-fake-scoped", scoped.clear, lambda: bool(scoped))
+    try:
+        process_state.reset_all_process_state(per_test_only=True)
+        assert session == {"warm": True}, "a scoped sweep cleared a per_test=False owner"
+        assert not scoped, "a scoped sweep left a per-test owner warm"
+        assert process_state.has_any_process_state() is True, "visibility ignored per_test=False state"
+        process_state.reset_all_process_state()
+        assert not session, "the full sweep skipped a per_test=False owner"
+        assert process_state.has_any_process_state() is False, "full reset left state visible"
+    finally:
+        process_state.unregister("test-fake-session")
+        process_state.unregister("test-fake-scoped")
+
+
+def test_scoped_failure_runs_later_selected_and_names_the_first() -> None:
+    """Kills M8: scoped failure must not skip later selected owners or lose its attribution."""
+    calls: list[str] = []
+
+    def _boom() -> None:
+        raise RuntimeError("scoped boom")
+
+    caught: RuntimeError | None = None
+    try:
+        process_state.register("test-fake-scope-boom", _boom, lambda: False)
+        process_state.register("test-fake-scope-later", lambda: calls.append("later"), lambda: bool(calls))
+        process_state.register(
+            "test-fake-scope-skipped", lambda: calls.append("skipped"), lambda: False, per_test=False
+        )
+        process_state.reset_all_process_state(per_test_only=True)
+    except RuntimeError as exc:
+        caught = exc
+    finally:
+        process_state.unregister("test-fake-scope-boom")
+        process_state.unregister("test-fake-scope-later")
+        process_state.unregister("test-fake-scope-skipped")
+    assert caught is not None, "a failing scoped reset vanished instead of surfacing"
+    assert str(caught) == "process-state reset failed for test-fake-scope-boom"
+    assert isinstance(caught.__cause__, RuntimeError) and str(caught.__cause__) == "scoped boom"
+    assert calls == ["later"], f"scoped failure ran {calls}, skipping later or running a skipped owner"
+
+
+def test_scoped_empty_selection_is_quiet_and_empty_registry_refuses_exactly() -> None:
+    """Kills M7: empty registry refuses with its exact message; an empty selection is a no-op."""
+    from safe_url import process_state as leaf
+
+    message = (
+        "process-state reset: no owner is registered, so the sweep would certify "
+        "state it never touched (import the stateful owners before resetting)"
+    )
+    saved = dict(leaf._Entries)
+    try:
+        leaf._Entries.clear()
+        for kwargs in ({}, {"per_test_only": True}):
+            with pytest.raises(RuntimeError) as caught:
+                process_state.reset_all_process_state(**kwargs)
+            assert str(caught.value) == message
+        holder = {"warm": True}
+        leaf.register("test-fake-only-session", holder.clear, lambda: bool(holder), per_test=False)
+        process_state.reset_all_process_state(per_test_only=True)
+        assert holder == {"warm": True}, "a scoped no-op emptied a skipped owner"
+    finally:
+        leaf._Entries.clear()
+        leaf._Entries.update(saved)
+
+
+def test_scoped_sweep_filters_finalizer_phase_by_owner_scope() -> None:
+    """Kills M32: finalizer loop ignores per_test_only; skipped finalizer runs or fails."""
+    calls: list[str] = []
+
+    def _session_final() -> None:
+        calls.append("session-final")
+        raise RuntimeError("finalizer boom")
+
+    process_state.register(
+        "test-finalizer-session",
+        lambda: calls.append("session-reset"),
+        lambda: False,
+        finalizer=_session_final,
+        per_test=False,
+    )
+    process_state.register(
+        "test-finalizer-selected",
+        lambda: calls.append("selected-reset"),
+        lambda: False,
+        finalizer=lambda: calls.append("selected-final"),
+    )
+    raised: RuntimeError | None = None
+    try:
+        process_state.reset_all_process_state(per_test_only=True)
+        assert calls == ["selected-reset", "selected-final"], f"scoped ran session hooks: {calls}"
+        calls.clear()
+        try:
+            process_state.reset_all_process_state()
+        except RuntimeError as exc:
+            raised = exc
+        assert calls == ["session-reset", "selected-reset", "session-final", "selected-final"]
+        assert raised is not None and "test-finalizer-session" in str(raised)
+    finally:
+        process_state.unregister("test-finalizer-session")
+        process_state.unregister("test-finalizer-selected")
+
+
+def test_register_replaces_scope_flag_and_both_doors_are_keyword_only() -> None:
+    """Kills M5 and M6: keyword-only markers enforce, and re-register updates the scope flag."""
+    holder = {"warm": True}
+    process_state.register("test-fake-reregister", holder.clear, lambda: bool(holder), per_test=False)
+    process_state.register("test-fake-reregister", holder.clear, lambda: bool(holder), per_test=True)
+    try:
+        process_state.reset_all_process_state(per_test_only=True)
+        assert not holder, "re-register kept the old per_test=False flag"
+    finally:
+        process_state.unregister("test-fake-reregister")
+    register_any = cast(Callable[..., object], process_state.register)
+    reset_any = cast(Callable[..., object], process_state.reset_all_process_state)
+    try:
+        with pytest.raises(TypeError):
+            register_any("test-fake-positional", lambda: None, lambda: False, False)
+    finally:
+        process_state.unregister("test-fake-positional")
+    with pytest.raises(TypeError):
+        reset_any(True)
+    assert "test-fake-positional" not in process_state.registered_owners()

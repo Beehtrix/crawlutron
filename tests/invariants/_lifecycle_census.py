@@ -13,7 +13,6 @@ from functools import cache
 from tests._walk_primitives import SCAN_ROOTS, discovered_files
 from tests.chokepoint_paths import REPO_ROOT, relative_posix
 from tests.chokepoint_walks import (
-    canonical_tree,
     nodes_of,
     offender_at,
     parent_map,
@@ -24,10 +23,18 @@ from tests.chokepoint_walks import (
 from tests.invariants._lifecycle_door import (
     DOOR_TEST_FILES,
     PROBE_PATH,
-    door_modules,
+    DoorImportRecord,
+    _cached_door_facts,
+    _clear_cached_door_facts,
+    _door_candidates,
+    _door_facts_for,
+    _door_rows_from_candidates,
+    _DoorFactsBuilder,
+    _file_door_imports,
+    _remember_door_facts,
     is_door_file,
 )
-from tests.invariants._lifecycle_retire import retire_rows
+from tests.invariants._lifecycle_retire import base_retire_rows, retire_rows
 
 _SPAWN_LEAVES = frozenset({"create_task", "ensure_future"})
 _MONKEY_LEAVES = frozenset({"setattr", "setitem"})
@@ -93,7 +100,7 @@ def _spawn_offenders(tree: ast.Module, path: pathlib.Path) -> list[str]:
 
 
 def _retire_offenders(tree: ast.Module, path: pathlib.Path) -> list[str]:
-    return retire_rows(tree, path, door_modules(_module_paths()))
+    return retire_rows(tree, path, _door_facts_for(_module_paths()))
 
 
 def _literal(expr: ast.AST) -> str:
@@ -167,31 +174,81 @@ def _group(relative: str) -> str:
 
 
 @cache
+def _scan_offenders() -> dict[str, list[str]]:
+    """Stream every module once; door facts finalize after all files are seen."""
+    from tests._walk_primitives import _streamed_trees
+
+    rows: dict[str, list[str]] = {f"{kind}.{group}": [] for kind in _DETECTORS for group in _GROUPS}
+    facts = _cached_door_facts()
+    builder = _DoorFactsBuilder() if facts is None else None
+    retire_files: list[
+        tuple[
+            pathlib.Path,
+            str,
+            list[str],
+            list[tuple[int, str]],
+            tuple[DoorImportRecord, ...],
+        ]
+    ] = []
+    for path, tree in _streamed_trees(_module_paths()):
+        group = _group(relative_posix(path))
+        rows[f"spawn.{group}"].extend(_spawn_offenders(tree, path))
+        rows[f"substitution.{group}"].extend(_substitution_offenders(tree, path))
+        candidates = _door_candidates(tree, path)
+        records: tuple[DoorImportRecord, ...]
+        if builder is not None:
+            records = builder.add(tree, path)
+        elif candidates:
+            records = _file_door_imports(tree, path)
+        else:
+            records = ()
+        retire_files.append((path, group, base_retire_rows(tree, path), candidates, records))
+    if builder is not None:
+        facts = builder.facts()
+        _remember_door_facts(facts)
+    assert facts is not None
+    for path, group, base_rows, candidates, records in retire_files:
+        rows[f"retire.{group}"].extend(base_rows)
+        if candidates:
+            rows[f"retire.{group}"].extend(_door_rows_from_candidates(path, candidates, records, facts))
+    return rows
+
+
+@cache
 def _measured() -> dict[str, int]:
-    """All six ratchet rows in ONE walk: three detectors, six parametrized tests.
+    """All six ratchet rows in ONE stream: three detectors, six parametrized tests.
 
     Each test previously re-walked every module and re-ran every detector, so a
     six-row ratchet parsed and scanned the tree six times to answer six counts.
     """
-    counts = {f"{kind}.{group}": 0 for kind in _DETECTORS for group in _GROUPS}
-    for path in _module_paths():
-        tree = canonical_tree(path)
-        group = _group(relative_posix(path))
-        for kind, detector in _DETECTORS.items():
-            counts[f"{kind}.{group}"] += len(detector(tree, path))
-    return counts
+    return {row: len(offenders) for row, offenders in _scan_offenders().items()}
 
 
 def _row_offenders(row: str) -> list[str]:
-    kind, group = row.split(".")
-    return [
-        offender
-        for path in _module_paths()
-        if _group(relative_posix(path)) == group
-        for offender in _DETECTORS[kind](canonical_tree(path), path)
-    ]
+    return list(_scan_offenders()[row])
 
 
 def _probe(source: str, path: pathlib.Path = PROBE_PATH) -> dict[str, list[str]]:
     tree = parsed_source(source, filename=str(path))
     return {kind: detector(tree, path) for kind, detector in _DETECTORS.items()}
+
+
+def _reset_result_caches() -> None:
+    """Clear this owner's tree-free result caches and the door-facts cache."""
+    _measured.cache_clear()
+    _scan_offenders.cache_clear()
+    _clear_cached_door_facts()
+
+
+def _has_result_cache_state() -> bool:
+    """True only while a result cache or the door-facts cache is populated."""
+    return bool(
+        _measured.cache_info().currsize
+        or _scan_offenders.cache_info().currsize
+        or _cached_door_facts() is not None
+    )
+
+
+from crawlutron.runtime import process_state as _process_state
+
+_process_state.register(__name__, _reset_result_caches, _has_result_cache_state, per_test=False)
