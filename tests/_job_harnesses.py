@@ -68,6 +68,20 @@ _SETTLED_STATUSES = frozenset(status.value for status in TERMINAL_STATUSES)
 _JOINABLE_STATUSES = _SETTLED_STATUSES - {JobStatus.CANCELLED.value}
 
 
+async def run_job_with_engine(engine, job_id: str, store: JobStore, **run_kwargs) -> None:
+    """Install an engine seam for one run and always reset it afterwards."""
+    from crawlutron.config.settings import CrawlerSettings
+    from crawlutron.service import job_runner
+
+    job_runner.install_execute_crawl(engine)
+    try:
+        await job_runner.run_job(
+            job_id, store, CrawlerSettings.from_mapping({}), asyncio.Event(), **run_kwargs
+        )
+    finally:
+        job_runner.reset_execute_crawl()
+
+
 async def run_job_control_test(
     app: FastAPI,
     job_store: JobStore,
@@ -288,6 +302,18 @@ def _execution_policy(policy: PolicyLike | None) -> PolicyLike:
     return effective
 
 
+def arm_claim_then_shutdown(monkeypatch, store, shutdown) -> None:
+    """Wrap the store's status write so a successful claim immediately sets shutdown."""
+    real_status = store.aset_status
+
+    async def claim_then_shutdown(*args, **kwargs):
+        claimed = await real_status(*args, **kwargs)
+        shutdown.set()
+        return claimed
+
+    monkeypatch.setattr(store, "aset_status", claim_then_shutdown)
+
+
 __all__ = [
     "ScriptedExecute",
     "_create_api_job",
@@ -298,6 +324,7 @@ __all__ = [
     "_seed_job",
     "_wait_status",
     "_wait_until",
+    "arm_claim_then_shutdown",
     "assert_settled",
     "drive_job",
     "frontier",
@@ -311,6 +338,7 @@ __all__ = [
     "recording_execute",
     "run_api_job",
     "run_job_control_test",
+    "run_job_with_engine",
     "run_scripted_api_job",
     "run_seeded_job",
     "run_seeded_scripted_job",

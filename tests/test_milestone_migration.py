@@ -3,19 +3,17 @@
 from __future__ import annotations
 
 import json
-import runpy
-import subprocess
-import sys
 from collections.abc import Sequence
 
 import pytest
+
+_UNSET = object()
 
 import scripts.labels_milestones as milestones_module
 from scripts.labels import GhError
 from scripts.labels_manifest import Refusal, allow, load_config, milestone_prefix
 from scripts.labels_milestones import counts, main, mapping, resolve, rows
-from tests._labels_fixtures import Stub
-from tests.chokepoint_paths import REPO_ROOT
+from tests._labels_fixtures import Stub, assert_module_entrypoint, assert_script_help
 
 #: The nine milestone titles the API served on 2026-12-13; a fixture, not a live read.
 LIVE_TITLES = [
@@ -42,6 +40,19 @@ PREFIX = "milestone:"
 
 TITLE = "M1 Security & isolation"
 CARRIER = [{"number": 7, "labels": [{"name": f"{PREFIX}{TITLE}"}], "milestone": None}]
+
+
+def _stub(
+    *,
+    labels: list[dict[str, object]] | None = None,
+    milestones: object = _UNSET,
+    failures: list[str] | None = None,
+) -> Stub:
+    return Stub(
+        labels=[{"name": f"{PREFIX}{TITLE}"}] if labels is None else labels,
+        milestones=[[{"number": 1, "title": TITLE}]] if milestones is _UNSET else milestones,
+        failures=[] if failures is None else failures,
+    )
 
 
 def test_every_retired_milestone_label_maps_onto_a_live_milestone_title() -> None:
@@ -80,7 +91,7 @@ def test_one_issue_naming_two_milestone_labels_is_refused() -> None:
 
 def test_the_dry_run_is_the_default_and_writes_nothing(capsys: pytest.CaptureFixture[str]) -> None:
     """Kills a mutant whose bare invocation applies: a reviewed plan is the default."""
-    stub = Stub(labels=[{"name": f"{PREFIX}{TITLE}"}], milestones=[[{"number": 1, "title": TITLE}]])
+    stub = _stub()
     stub.pages = [CARRIER]
     assert main([], runner=stub) == 0
     assert stub.patches == []
@@ -92,7 +103,7 @@ def test_a_label_no_milestone_title_settles_is_refused_before_any_write(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Kills a mutant that maps an unknown label to the nearest milestone and writes it."""
-    stub = Stub(labels=[{"name": "milestone:M9 Unlisted"}], milestones=[[{"number": 1, "title": TITLE}]])
+    stub = _stub(labels=[{"name": "milestone:M9 Unlisted"}])
     assert main(["--apply"], runner=stub) == 2
     assert stub.patches == [] and stub.writes == [], "an unmappable label writes nothing"
     assert "matches no single milestone" in capsys.readouterr().out
@@ -100,14 +111,14 @@ def test_a_label_no_milestone_title_settles_is_refused_before_any_write(
 
 def test_a_milestone_listing_that_is_not_a_page_list_is_refused() -> None:
     """Kills a mutant iterating a scalar milestone payload, crashing instead of refusing."""
-    stub = Stub(labels=[{"name": f"{PREFIX}{TITLE}"}], milestones={"not": "a list"})
+    stub = _stub(milestones={"not": "a list"})
     assert main(["--apply"], runner=stub) == 2
     assert stub.patches == []
 
 
 def test_an_issue_field_that_disagrees_with_its_label_is_refused() -> None:
     """Kills a mutant that overwrites a field a human already set, losing that decision."""
-    stub = Stub(labels=[{"name": f"{PREFIX}{TITLE}"}], milestones=[[{"number": 1, "title": TITLE}]])
+    stub = _stub()
     stub.pages = [[{"number": 7, "labels": [{"name": f"{PREFIX}{TITLE}"}], "milestone": {"number": 3}}]]
     assert main(["--apply"], runner=stub) == 2
     assert stub.patches == [] and stub.writes == []
@@ -115,11 +126,7 @@ def test_an_issue_field_that_disagrees_with_its_label_is_refused() -> None:
 
 def test_the_shared_door_retries_a_transient_failure() -> None:
     """Kills a mutant that re-implements the call and retries no rate limit."""
-    stub = Stub(
-        labels=[{"name": f"{PREFIX}{TITLE}"}],
-        milestones=[[{"number": 1, "title": TITLE}]],
-        failures=["You have exceeded a secondary rate limit"],
-    )
+    stub = _stub(failures=["You have exceeded a secondary rate limit"])
     assert main([], runner=stub) == 0
     assert len([argv for argv in stub.calls if argv[:2] == ["label", "list"]]) == 2
 
@@ -141,21 +148,21 @@ def test_no_milestone_label_live_is_a_no_op(capsys: pytest.CaptureFixture[str]) 
 
 def test_a_milestone_page_that_is_not_a_list_is_refused() -> None:
     """Kills a mutant iterating a scalar page, crashing instead of refusing a shape it cannot trust."""
-    stub = Stub(labels=[{"name": f"{PREFIX}{TITLE}"}], milestones=[[{"number": 1, "title": TITLE}], 5])
+    stub = _stub(milestones=[[{"number": 1, "title": TITLE}], 5])
     assert main(["--apply"], runner=stub) == 2
     assert stub.patches == []
 
 
 def test_a_milestone_entry_without_a_number_is_refused() -> None:
     """Kills a mutant keying a milestone on a title alone, mapping every label to `None`."""
-    stub = Stub(labels=[{"name": f"{PREFIX}{TITLE}"}], milestones=[[{"title": TITLE}]])
+    stub = _stub(milestones=[[{"title": TITLE}]])
     assert main(["--apply"], runner=stub) == 2
     assert stub.patches == []
 
 
 def test_an_issue_page_that_is_not_a_list_is_refused() -> None:
     """Kills a mutant trusting a carrier census it never shape-checked."""
-    stub = Stub(labels=[{"name": f"{PREFIX}{TITLE}"}], milestones=[[{"number": 1, "title": TITLE}]])
+    stub = _stub()
     stub.pages = [5]
     assert main(["--apply"], runner=stub) == 2
     assert stub.patches == []
@@ -163,7 +170,7 @@ def test_an_issue_page_that_is_not_a_list_is_refused() -> None:
 
 def test_the_issue_listing_that_is_not_a_page_list_is_refused() -> None:
     """Kills a mutant iterating one flat listing as if it were pages of one."""
-    stub = Stub(labels=[{"name": f"{PREFIX}{TITLE}"}], milestones=[[{"number": 1, "title": TITLE}]])
+    stub = _stub()
     stub.pages = 5
     assert main(["--apply"], runner=stub) == 2
     assert stub.patches == []
@@ -171,17 +178,12 @@ def test_the_issue_listing_that_is_not_a_page_list_is_refused() -> None:
 
 def test_the_module_entry_point_runs_main(monkeypatch: pytest.MonkeyPatch) -> None:
     """Kills a mutant that defines the entry point but never runs it."""
-    monkeypatch.setattr(sys, "argv", ["labels_milestones", "--help"])
-    module = milestones_module.__file__
-    assert module is not None
-    with pytest.raises(SystemExit) as caught:
-        runpy.run_path(module, run_name="__main__")
-    assert caught.value.code == 0
+    assert_module_entrypoint(milestones_module.__file__, "labels_milestones", monkeypatch)
 
 
 def test_an_issue_entry_that_is_not_an_object_is_refused() -> None:
     """Kills a mutant reading a bare number as an issue and writing its milestone."""
-    stub = Stub(labels=[{"name": f"{PREFIX}{TITLE}"}], milestones=[[{"number": 1, "title": TITLE}]])
+    stub = _stub()
     stub.pages = [[7]]
     assert main(["--apply"], runner=stub) == 2
     assert stub.patches == []
@@ -189,16 +191,7 @@ def test_an_issue_entry_that_is_not_an_object_is_refused() -> None:
 
 def test_the_script_runs_as_the_workflow_invokes_it() -> None:
     """Kills a mutant whose entry point only works inside pytest's import path."""
-    done = subprocess.run(
-        [sys.executable, "-m", "scripts.labels_milestones", "--help"],
-        cwd=REPO_ROOT,
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=60,
-    )
-    assert done.returncode == 0
-    assert "usage: labels_milestones" in done.stdout
+    assert_script_help("scripts.labels_milestones", "usage: labels_milestones")
 
 
 def test_counts_tallies_issues_not_labels() -> None:

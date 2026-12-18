@@ -2,7 +2,7 @@
 
 One line per support module under `tests/`. Derived from the live tree: the roster is a walk of `tests/` for support modules, and each purpose is that module's own first docstring line. Re-render with `.venv/bin/python -m scripts.site.test_harness_map --render`.
 
-The tree holds **216** support modules in **17** directories.
+The tree holds **224** support modules in **19** directories.
 This page is a directory of what the harness already owns, not a tutorial — see
 `docs/testing.md` for the design "why".
 
@@ -81,6 +81,7 @@ This page is a directory of what the harness already owns, not a tutorial — se
 | `_mcp_wire_helpers` | MCP wire-shape helpers shared by the MCP test suites. |
 | `_member_manifest` | Strict typed projection of a workspace member manifest. |
 | `_metrics_budget_ledger` | Hermetic budget ledger for the metrics gates (#253). |
+| `_metrics_rebind_harness` | Shared doubles and thread helpers for the metrics rebind and counter teardown suites. |
 | `_numeric_surface` | Shared mechanics for the numeric request-surface gates (core service and SDK). |
 | `_office_container_harnesses` | In-memory Office container builders shared by the extraction behavior tests. |
 | `_office_cost` | Counted-work instrument for the office scan bounds. |
@@ -93,8 +94,9 @@ This page is a directory of what the harness already owns, not a tutorial — se
 | `_profile_doubles` | A request-profile double whose value set flips after its first resolution. |
 | `_quota_harness` | One keyed-service test client: a per-request register, key admin, and one browser. |
 | `_ratchet` | The ratchet funnel: every budget gate supplies its own budgets, collector and prose, and gets back the work-list, not-exceeded/tight/deterministic assertions and a whole-tree proof -- written once, not five copies. ``Offender`` stays… |
+| `_read_door_helpers` | Shared assertions and work-drivers for the read-door test modules. |
 | `_recursive_harnesses` | Harnesses for driving ``run_recursive_crawl`` from a test: a dispatch test is about at most four of twenty keywords, so ``drive_recursive_crawl`` binds the uncontested defaults against production's own signature rather than restating it. |
-| `_redirect_walker_helpers` | The injected ``store_cookies`` seam used by RedirectWalker tests. |
+| `_redirect_walker_helpers` | Shared doubles and walk runners for the RedirectWalker test modules. |
 | `_release_git` | Hermetic git environment for release-script scratch repositories. |
 | `_release_tags` | The release tag vocabulary, derived from the roster rather than hand-listed. |
 | `_render_producer` | Call the ``/v1/render`` producer the way an endpoint test needs to; it is a plain coroutine, not a route, and every direct call spelled the same two arguments (default settings, a worker) next to the per-test payload. |
@@ -119,6 +121,7 @@ This page is a directory of what the harness already owns, not a tutorial — se
 | `_timing_harnesses` | Zero-wall instruments, re-exported from the one clock home (#843). |
 | `_transport_doubles` | Transport-level test seams: a scripted httpx transport, and the genuine curl_cffi fetcher in an isolated spawned interpreter (in-process curl_cffi busy-spins the GIL). |
 | `_typing_classifier` | The annotation classifier: which annotations carry an undeclared record or an ``Any``. |
+| `_validation_error_helpers` | Shared pydantic validation-error assertions for the model bound tests. |
 | `_validation_helpers` | Admit-or-None validation helpers for policy and model tests. |
 | `_walk_assertions` | Detector assertions: bite once, fire once, stay clean. |
 | `_walk_doors` | Shared door-walk primitives for the read and write gates. |
@@ -144,6 +147,12 @@ This page is a directory of what the harness already owns, not a tutorial — se
 | `_jscpd_report_types` | The jscpd report's shape, declared once: jscpd's JSON report is an external boundary whose key set the duplication gate depends on (``firstFile``/``secondFile``/ ``fragment``/``tokens``); a dropped key fails at the consumer instead of as… |
 | `_probe_types` | Type definitions for probe_session. |
 
+## tests/admission/
+
+| Module | Purpose |
+| --- | --- |
+| `_task_scope_harness` | Shared doubles and scope helpers for the task-scope admission suites. |
+
 ## tests/api/
 
 | Module | Purpose |
@@ -162,6 +171,7 @@ This page is a directory of what the harness already owns, not a tutorial — se
 
 | Module | Purpose |
 | --- | --- |
+| `_cli_harness` | Shared hermetic httpx handlers for the CLI behavior suites. |
 | `_contract_fixture` | The discovery documents a healthy service serves, plus the transport doors. |
 | `_up_harness` | Shared doubles for the ``crawlutron up`` tests: scripted subprocess and spawn. |
 
@@ -252,8 +262,10 @@ This page is a directory of what the harness already owns, not a tutorial — se
 | --- | --- |
 | `_fake_run` | A subprocess double that records release-script command construction. |
 | `_install_graph_doubles` | Run doubles and report fixtures shared by the install-graph wait suites. |
+| `_recorded_runner` | A recording subprocess double shared by the release script test suites. |
 | `_scratch_repo` | Real scratch git repositories for release roster tests, never the live tree. |
 | `_script_loader` | Load release entrypoints as modules for behavioral tests. |
+| `_script_run_harness` | Shared arrangement for release scripts wired to a FakeRun and a scratch root. |
 | `_test_base` | Shared test utilities for release scripts. |
 | `_verify_door` | Shared doubles for the published-roster verifier's behavioural tests. |
 | `_verify_rows` | Shared reply builders for the published-roster verifier rows: one shape per verdict input. |
@@ -275,6 +287,12 @@ This page is a directory of what the harness already owns, not a tutorial — se
 | Module | Purpose |
 | --- | --- |
 | `_numeric_corruption` | Shared arrangements for the persisted-numeric corruption suites. |
+
+## tests/transport/
+
+| Module | Purpose |
+| --- | --- |
+| `_sitemap_xml_helpers` | Shared sitemap XML builders and routed fetcher for sitemap walk tests. |
 
 ## tests/workflows/
 

@@ -21,11 +21,11 @@ from crawlutron.deployment import DEFAULT_BASE_URL
 from crawlutron.models.json_value import JsonValue
 from crawlutron_mcp.constants import INTERNAL_ERROR, INVALID_REQUEST, MCP_PROTOCOL_VERSION, METHOD_NOT_FOUND
 from crawlutron_mcp.registry import TOOLS_BY_NAME
-from crawlutron_mcp.transport import ServiceRefusal
 from crawlutron_mcp_app import __main__ as entry
 from crawlutron_mcp_app.http_transport import HttpServiceTransport
 from crawlutron_mcp_app.server import dispatch, serve
 from crawlutron_sdk.wire import Endpoint
+from tests.mcp._tool_calls import service_refusal_text
 
 
 class _EchoTransport:
@@ -50,6 +50,12 @@ _CEREMONY: dict[str, JsonValue] = {
 }
 
 
+async def _serve_script(monkeypatch, script: str) -> list[str]:
+    out = _scripted(monkeypatch, script)
+    assert await serve(_EchoTransport()) == 0
+    return out.getvalue().splitlines()
+
+
 async def test_the_loop_answers_every_non_empty_line_and_skips_blanks(monkeypatch) -> None:
     """One response per non-empty line: a valid call, a broken body, and EOF."""
     script = (
@@ -62,9 +68,7 @@ async def test_the_loop_answers_every_non_empty_line_and_skips_blanks(monkeypatc
         '{"jsonrpc": "2.0", "id": 2, \n'
         "[1, 2, 3]\n"
     )
-    out = _scripted(monkeypatch, script)
-    assert await serve(_EchoTransport()) == 0
-    lines = out.getvalue().splitlines()
+    lines = await _serve_script(monkeypatch, script)
     assert len(lines) == 3
     assert '"id": 1' in lines[0]
     assert str(INVALID_REQUEST) in lines[1]
@@ -116,9 +120,7 @@ async def test_the_loop_writes_nothing_for_a_notification(monkeypatch) -> None:
         '{"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {}}\n'
         '{"jsonrpc": "2.0", "id": 7, "method": "tools/list"}\n'
     )
-    out = _scripted(monkeypatch, script)
-    assert await serve(_EchoTransport()) == 0
-    lines = out.getvalue().splitlines()
+    lines = await _serve_script(monkeypatch, script)
     assert len(lines) == 1, f"a notification was answered: {lines}"
     assert '"id": 7' in lines[0]
 
@@ -225,28 +227,14 @@ def test_the_knobs_treat_an_empty_env_as_unset(monkeypatch) -> None:
 
 async def test_a_service_error_status_is_a_typed_refusal() -> None:
     """A 500 is unreachable-by-contract: the refusal names the address."""
-    transport = HttpServiceTransport(
-        Endpoint("http://service", transport=httpx.ASGITransport(app=_BrokenApp()))
-    )
-    try:
-        with pytest.raises(ServiceRefusal) as refusal:
-            await transport.call_tool("list_jobs", {})
-    finally:
-        await transport.aclose()
-    assert "http://service" in str(refusal.value)
+    message = await service_refusal_text(_BrokenApp(), "call_tool", ("list_jobs", {}))
+    assert "http://service" in message
 
 
 async def test_an_answer_without_a_result_is_a_typed_refusal() -> None:
     """A body that is not a JSON-RPC result cannot be relayed: it is refused, not reshaped."""
-    transport = HttpServiceTransport(
-        Endpoint("http://service", transport=httpx.ASGITransport(app=_BrokenApp(body=True)))
-    )
-    try:
-        with pytest.raises(ServiceRefusal) as refusal:
-            await transport.call_tool("list_jobs", {})
-    finally:
-        await transport.aclose()
-    assert "no result" in str(refusal.value)
+    message = await service_refusal_text(_BrokenApp(body=True), "call_tool", ("list_jobs", {}))
+    assert "no result" in message
 
 
 async def test_health_passes_on_200_and_refuses_anything_else() -> None:
@@ -258,13 +246,8 @@ async def test_health_passes_on_200_and_refuses_anything_else() -> None:
         await healthy.health()
     finally:
         await healthy.aclose()
-    broken = HttpServiceTransport(Endpoint("http://service", transport=httpx.ASGITransport(app=_BrokenApp())))
-    try:
-        with pytest.raises(ServiceRefusal) as refusal:
-            await broken.health()
-    finally:
-        await broken.aclose()
-    assert "GET /health answered 500" in str(refusal.value)
+    message = await service_refusal_text(_BrokenApp(), "health")
+    assert "GET /health answered 500" in message
 
 
 class _ReachableTransport:
@@ -306,16 +289,18 @@ class _BrokenApp:
 
     async def __call__(self, scope, receive, send) -> None:
         """Answer by path and mode; the payloads are the two refusal shapes."""
+
+        async def answer(status: int, body: bytes) -> None:
+            await send({"type": "http.response.start", "status": status, "headers": []})
+            await send({"type": "http.response.body", "body": body})
+
         if scope["path"] == "/health" and self._health:
-            await send({"type": "http.response.start", "status": 200, "headers": []})
-            await send({"type": "http.response.body", "body": b"{}"})
+            await answer(200, b"{}")
             return
         if self._body:
-            await send({"type": "http.response.start", "status": 200, "headers": []})
-            await send({"type": "http.response.body", "body": b'{"jsonrpc": "2.0", "id": 1}'})
+            await answer(200, b'{"jsonrpc": "2.0", "id": 1}')
             return
-        await send({"type": "http.response.start", "status": 500, "headers": []})
-        await send({"type": "http.response.body", "body": b"{}"})
+        await answer(500, b"{}")
 
 
 def _tool_call_body(request_id: int) -> dict[str, JsonValue]:

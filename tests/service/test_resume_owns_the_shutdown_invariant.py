@@ -11,7 +11,7 @@ from crawlutron.service.job_liveness import revert_to_paused
 from crawlutron.storage.job_store import JobStatus
 from crawlutron.storage.safe_db import allow_on_loop
 from tests._job_drivers import _seed_job
-from tests._job_harnesses import make_job_store
+from tests._job_harnesses import arm_claim_then_shutdown, make_job_store
 
 ROOT = "http://example.test/root"
 POLICY: dict[str, JsonValue] = {"limits": {"max_depth": 0, "max_pages": 0, "respect_robots": False}}
@@ -26,6 +26,23 @@ def _paused_row(store):
     with allow_on_loop():
         assert store.set_status(job.job_id, JobStatus.PAUSED, expected=JobStatus.PENDING)
     return job
+
+
+async def _resume(store, job, shutdown):
+    """Resume ``job`` through the real door with fresh settings."""
+    return await job_runner.resume_job(job.job_id, store, CrawlerSettings.from_mapping({}), shutdown)
+
+
+def _set_running_claim(store, job, token: str) -> None:
+    """Move the paused row to RUNNING, claimed by ``token`` at a fixed clock."""
+    with allow_on_loop():
+        assert store.set_status(
+            job.job_id,
+            JobStatus.RUNNING,
+            expected=JobStatus.PAUSED,
+            claimed_by=token,
+            claim_now=1000.0,
+        )
 
 
 class TestResumeOwnsTheShutdownInvariant:
@@ -46,16 +63,12 @@ class TestResumeOwnsTheShutdownInvariant:
         monkeypatch.setattr(store, "aset_status", _counted)
         monkeypatch.setattr(job_runner, "start_job", lambda job_id, *a, **k: spawned.append(job_id))
         try:
-            outcome = await job_runner.resume_job(
-                job.job_id, store, CrawlerSettings.from_mapping({}), shutdown
-            )
+            outcome = await _resume(store, job, shutdown)
             assert outcome == "conflict", f"resume reported {outcome!r} after shutdown was set"
             assert claim_writes == [], "the refused resume still wrote a claim"
             row = await store.aload(job.job_id)
             assert row is not None and row.status is JobStatus.PAUSED and row.claimed_by is None
-            resumed = await job_runner.resume_job(
-                job.job_id, store, CrawlerSettings.from_mapping({}), asyncio.Event()
-            )
+            resumed = await _resume(store, job, asyncio.Event())
             assert resumed == "ok", f"the refused row was not resumable again: {resumed!r}"
             assert spawned == [job.job_id], "the second resume did not spawn its runner"
             row = await store.aload(job.job_id)
@@ -68,18 +81,9 @@ class TestResumeOwnsTheShutdownInvariant:
         store = make_job_store(tmp_path)
         job = _paused_row(store)
         shutdown = asyncio.Event()
-        real_status = store.aset_status
-
-        async def claim_then_shutdown(*args, **kwargs):
-            claimed = await real_status(*args, **kwargs)
-            shutdown.set()
-            return claimed
-
-        monkeypatch.setattr(store, "aset_status", claim_then_shutdown)
+        arm_claim_then_shutdown(monkeypatch, store, shutdown)
         try:
-            outcome = await job_runner.resume_job(
-                job.job_id, store, CrawlerSettings.from_mapping({}), shutdown
-            )
+            outcome = await _resume(store, job, shutdown)
             assert outcome == "conflict", f"resume reported {outcome!r} after shutting down mid-CAS"
             row = await store.aload(job.job_id)
             assert row is not None and row.status is JobStatus.PAUSED and row.claimed_by is None
@@ -102,9 +106,7 @@ class TestResumeOwnsTheShutdownInvariant:
 
         monkeypatch.setattr(job_runner, "start_job", start_after_shutdown)
         try:
-            outcome = await job_runner.resume_job(
-                job.job_id, store, CrawlerSettings.from_mapping({}), shutdown
-            )
+            outcome = await _resume(store, job, shutdown)
             assert outcome == "ok"
             assert spawned, "resume must have spawned the runner this test forces down"
             await spawned[0]
@@ -151,14 +153,7 @@ class TestResumeOwnsTheShutdownInvariant:
         """Kills the mutant that warns when another owner legitimately holds the row."""
         store = make_job_store(tmp_path)
         job = _paused_row(store)
-        with allow_on_loop():
-            assert store.set_status(
-                job.job_id,
-                JobStatus.RUNNING,
-                expected=JobStatus.PAUSED,
-                claimed_by="owner",
-                claim_now=1000.0,
-            )
+        _set_running_claim(store, job, "owner")
         try:
             with caplog.at_level("WARNING", logger="crawlutron.service.job_liveness"):
                 reverted = await revert_to_paused(store, job.job_id, "not-the-owner")
@@ -172,14 +167,8 @@ class TestResumeOwnsTheShutdownInvariant:
         store = make_job_store(tmp_path)
         job = _paused_row(store)
         token = "abandoning-owner"
+        _set_running_claim(store, job, token)
         with allow_on_loop():
-            assert store.set_status(
-                job.job_id,
-                JobStatus.RUNNING,
-                expected=JobStatus.PAUSED,
-                claimed_by=token,
-                claim_now=1000.0,
-            )
             assert store.delete(job.job_id)
         try:
             with caplog.at_level("WARNING", logger="crawlutron.service.job_liveness"):
@@ -196,14 +185,7 @@ class TestResumeOwnsTheShutdownInvariant:
         store = make_job_store(tmp_path)
         job = _paused_row(store)
         token = "resume-owner"
-        with allow_on_loop():
-            assert store.set_status(
-                job.job_id,
-                JobStatus.RUNNING,
-                expected=JobStatus.PAUSED,
-                claimed_by=token,
-                claim_now=1000.0,
-            )
+        _set_running_claim(store, job, token)
         shutdown = asyncio.Event()
         renewals = 0
         real_renew = store.arenew_job_claim

@@ -7,6 +7,7 @@ from pathlib import Path
 
 from tests.release._fake_run import FakeRun
 from tests.release._script_loader import load_script
+from tests.release._script_run_harness import wire_script
 
 _MODULE = load_script("validate_all")
 
@@ -17,8 +18,14 @@ def _stage(root: Path, selector: str, version: str) -> None:
     (staged / f"{selector}-{version}-py3-none-any.whl").write_bytes(b"wheel")
 
 
-def _roster(monkeypatch, entries: list[dict[str, str]]) -> None:
-    monkeypatch.setenv("PACKAGES", json.dumps(entries))
+def _wire(monkeypatch, tmp_path, entries: list[dict[str, str]], *, fake=None):
+    return wire_script(
+        monkeypatch,
+        _MODULE,
+        tmp_path,
+        fake=fake,
+        envs={"PACKAGES": json.dumps(entries)},
+    )
 
 
 def test_one_failed_package_blocks_every_upload() -> None:
@@ -43,26 +50,36 @@ def test_a_clean_complete_roster_allows_upload() -> None:
     assert _MODULE.may_publish({"alpha": True, "beta": True}, ["alpha", "beta"]) is True
 
 
-def test_gate_refuses_when_one_package_is_absent(tmp_path: Path, monkeypatch) -> None:
-    """The real gate exits nonzero when a staged dist is missing."""
+def _staged_roster(tmp_path: Path, *, include_beta: bool) -> list[dict[str, str]]:
+    """Stage a two-package roster, optionally omitting beta's wheel."""
     entries = [{"selector": "alpha", "version": "1.0"}, {"selector": "beta", "version": "2.0"}]
     _stage(tmp_path, "alpha", "1.0")
-    _roster(monkeypatch, entries)
-    monkeypatch.setattr(_MODULE, "REPO_ROOT", tmp_path)
-    monkeypatch.setattr(_MODULE, "_run", FakeRun())
+    if include_beta:
+        _stage(tmp_path, "beta", "2.0")
+    return entries
+
+
+def _staged_hyphenated_wheel(tmp_path: Path, wheel_file: str) -> list[dict[str, str]]:
+    """Stage one wheel under the hyphenated selector's dist directory."""
+    entries = [{"selector": "crawlutron-safe-url", "version": "0.6.0"}]
+    staged = tmp_path / "dist" / "dist-crawlutron-safe-url"
+    staged.mkdir(parents=True)
+    (staged / wheel_file).write_bytes(b"wheel")
+    return entries
+
+
+def test_gate_refuses_when_one_package_is_absent(tmp_path: Path, monkeypatch) -> None:
+    """The real gate exits nonzero when a staged dist is missing."""
+    entries = _staged_roster(tmp_path, include_beta=False)
+    _wire(monkeypatch, tmp_path, entries)
 
     assert _MODULE.main() != 0
 
 
 def test_gate_checks_every_dist_when_roster_is_complete(tmp_path: Path, monkeypatch) -> None:
     """A complete roster runs strict twine over every staged distribution."""
-    entries = [{"selector": "alpha", "version": "1.0"}, {"selector": "beta", "version": "2.0"}]
-    _stage(tmp_path, "alpha", "1.0")
-    _stage(tmp_path, "beta", "2.0")
-    _roster(monkeypatch, entries)
-    run = FakeRun()
-    monkeypatch.setattr(_MODULE, "REPO_ROOT", tmp_path)
-    monkeypatch.setattr(_MODULE, "_run", run)
+    entries = _staged_roster(tmp_path, include_beta=True)
+    run = _wire(monkeypatch, tmp_path, entries, fake=FakeRun())
 
     assert _MODULE.main() == 0
     assert any("twine" in command and "--strict" in command for command in run.commands)
@@ -70,26 +87,16 @@ def test_gate_checks_every_dist_when_roster_is_complete(tmp_path: Path, monkeypa
 
 def test_a_hyphenated_selector_validates_its_normalized_wheel(tmp_path: Path, monkeypatch) -> None:
     """uv names the wheel after the PEP 427 component, so the selector must match it."""
-    entries = [{"selector": "crawlutron-safe-url", "version": "0.6.0"}]
-    staged = tmp_path / "dist" / "dist-crawlutron-safe-url"
-    staged.mkdir(parents=True)
-    (staged / "crawlutron_safe_url-0.6.0-py3-none-any.whl").write_bytes(b"wheel")
-    _roster(monkeypatch, entries)
-    monkeypatch.setattr(_MODULE, "REPO_ROOT", tmp_path)
-    monkeypatch.setattr(_MODULE, "_run", FakeRun())
+    entries = _staged_hyphenated_wheel(tmp_path, "crawlutron_safe_url-0.6.0-py3-none-any.whl")
+    _wire(monkeypatch, tmp_path, entries)
 
     assert _MODULE.main() == 0
 
 
 def test_a_foreign_wheel_in_the_staging_dir_does_not_validate(tmp_path: Path, monkeypatch) -> None:
     """A wheel built for another distribution must not satisfy the selector."""
-    entries = [{"selector": "crawlutron-safe-url", "version": "0.6.0"}]
-    staged = tmp_path / "dist" / "dist-crawlutron-safe-url"
-    staged.mkdir(parents=True)
-    (staged / "crawlutron_core-0.6.0-py3-none-any.whl").write_bytes(b"wheel")
-    _roster(monkeypatch, entries)
-    monkeypatch.setattr(_MODULE, "REPO_ROOT", tmp_path)
-    monkeypatch.setattr(_MODULE, "_run", FakeRun())
+    entries = _staged_hyphenated_wheel(tmp_path, "crawlutron_core-0.6.0-py3-none-any.whl")
+    _wire(monkeypatch, tmp_path, entries)
 
     assert _MODULE.main() != 0
 
@@ -98,8 +105,6 @@ def test_version_segment_mismatch_refuses(tmp_path: Path, monkeypatch) -> None:
     """Version 1.2 must not match wheel 1.20.0 (substring would wrongly pass)."""
     entries = [{"selector": "alpha", "version": "1.2"}]
     _stage(tmp_path, "alpha", "1.20.0")
-    _roster(monkeypatch, entries)
-    monkeypatch.setattr(_MODULE, "REPO_ROOT", tmp_path)
-    monkeypatch.setattr(_MODULE, "_run", FakeRun())
+    _wire(monkeypatch, tmp_path, entries)
 
     assert _MODULE.main() != 0
