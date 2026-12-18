@@ -2,7 +2,7 @@
 
 One line per support module under `tests/`. Derived from the live tree: the roster is a walk of `tests/` for support modules, and each purpose is that module's own first docstring line. Re-render with `.venv/bin/python -m scripts.site.test_harness_map --render`.
 
-The tree holds **226** support modules in **19** directories.
+The tree holds **229** support modules in **19** directories.
 This page is a directory of what the harness already owns, not a tutorial — see
 `docs/testing.md` for the design "why".
 
@@ -37,6 +37,7 @@ This page is a directory of what the harness already owns, not a tutorial — se
 | `_concurrency_probe` | Shared in-process concurrency-bound probing for the sync-crawl and search doors. |
 | `_cookie_helpers` | Writer for the legacy on-disk cookie jar format. |
 | `_cookie_retry_chain` | The one cookie-retry chain scenario the cffi-retry tests share. |
+| `_coverage_contract` | Independent oracle and readers for every coverage-source consumer. |
 | `_crawl_runners` | Crawl runners: payloads, pages, chains and strategy entry. |
 | `_deferred_close_harnesses` | Reusable deferred-close doubles and loop drivers shared by runtime and transport rows. |
 | `_delivery_gate_harness` | Shared rig for the delivery gate tests: scratch repositories, gh shims, and gate runs. |
@@ -67,6 +68,7 @@ This page is a directory of what the harness already owns, not a tutorial — se
 | `_job_drivers` | Job-driver doubles: frontier and typed-state fakes for runner tests. |
 | `_job_harnesses` | Job-runner test harness: stores, fake engine seams, and the job-state waits. |
 | `_job_store_doubles` | Job-store doubles whose subscription precedes the first read. |
+| `_job_store_seeding` | Seeded job-store fixture helpers for tests: rows, frontiers, snapshots. |
 | `_jscpd_gate_helpers` | The duplication gate wrapper fails closed on thin scans. |
 | `_labels_fixtures` | Shared fixtures for the issue-label tagger suites: a manifest, a plan, and a `gh` stub. |
 | `_lag_scheduling` | Loop-lag probe scripting, re-exported from the one clock home (#843). |
@@ -93,6 +95,7 @@ This page is a directory of what the harness already owns, not a tutorial — se
 | `_pool_harnesses` | Adapt a zero-argument fake factory to the ``build(settings)`` builder contract. |
 | `_probe_counters` | Timing-free probe counters: a wall-clock bound measures the host, these measure work. ``ProbedPath`` records the span each ``find`` scans; ``ProbedText`` adds every character and slice read, so a bound on the counter is a statement about… |
 | `_profile_doubles` | A request-profile double whose value set flips after its first resolution. |
+| `_publication_harness` | Shared async-publication harness: envelopes, retirement executes, and runner drive. |
 | `_quota_harness` | One keyed-service test client: a per-request register, key admin, and one browser. |
 | `_ratchet` | The ratchet funnel: every budget gate supplies its own budgets, collector and prose, and gets back the work-list, not-exceeded/tight/deterministic assertions and a whole-tree proof -- written once, not five copies. ``Offender`` stays… |
 | `_read_door_helpers` | Shared assertions and work-drivers for the read-door test modules. |

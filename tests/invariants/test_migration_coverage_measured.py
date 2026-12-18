@@ -1,7 +1,7 @@
 """Migrations are measured line by line: executed lines count, the rest do not.
 
-Coverage can only see yoyo's migrations because `[tool.coverage.run].source` carries
-the derived migrations dir; yoyo names each module after its absolute path.
+The measured source list is the coverage door's own `--cov` list, so dropping
+the migrations path from the door reds these rows.
 """
 
 from __future__ import annotations
@@ -9,23 +9,35 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import re
 import sys
 
+from tests._coverage_contract import (
+    action_coverage_flags,
+    derived_flags,
+    derived_sources,
+    makefile_coverage_flags,
+)
 from tests._subprocess_helpers import run_cmd
 from tests._walk_primitives import discovered_files, member_src_roots
 from tests.chokepoint_paths import REPO_ROOT
+from utils.paths import yoyo_migration_dirs
 
-_MIGRATIONS = REPO_ROOT / "packages/core/src/crawlutron/storage/migrations"
+_MIGRATIONS = yoyo_migration_dirs()[0]
 _TEST_MIGRATIONS = REPO_ROOT / "tests/test_migrations.py"
+_COV_FLAG = re.compile(r"--cov=([^\s]+)")
 
 _MEASURE_CODE = (
     "import coverage, json, os, tempfile\n"
     "from pathlib import Path\n"
-    'cov = coverage.Coverage(config_file=True, data_file=tempfile.mktemp(suffix=".cov", dir="/tmp"))\n'
+    'sources = json.loads(os.environ["CRAWLUTRON_DOOR_COV_SOURCES"])\n'
+    "cov = coverage.Coverage(config_file=True, source=sources, "
+    'data_file=tempfile.mktemp(suffix=".cov", dir="/tmp"))\n'
     "cov.start()\n"
     "from crawlutron.storage.migrations.runner import migrate_store\n"
     "from crawlutron.storage.migrations.manifest import StoreSchema\n"
-    'migrate_store(tempfile.mktemp(suffix=".db"), StoreSchema.CRAWL_JOBS)\n'
+    "for schema in (StoreSchema.CRAWL_JOBS, StoreSchema.RESULTS):\n"
+    '    migrate_store(tempfile.mktemp(suffix=".db"), schema)\n'
     "cov.stop()\n"
     'root = Path(os.environ["CRAWLUTRON_MIGRATIONS_ROOT"]).resolve()\n'
     "measured = {}\n"
@@ -35,6 +47,13 @@ _MEASURE_CODE = (
     "    measured[m.name] = [len(executable) - len(missing), len(executable)]\n"
     "print(json.dumps(measured))\n"
 )
+
+
+def _door_coverage_sources() -> list[str]:
+    """The ordered --cov source list the door passes, from the derived helper."""
+    flags = action_coverage_flags()
+    assert all(_COV_FLAG.match(flag) for flag in flags), flags
+    return _COV_FLAG.findall(" ".join(flags))
 
 
 def _migration_modules() -> tuple[pathlib.Path, ...]:
@@ -51,7 +70,7 @@ def _search_path(roots: list[str], inherited: str) -> str:
 
 
 def _measured_migration_coverage() -> dict[str, list[int]]:
-    """Per-file [covered, statements] from a subprocess that applies one schema.
+    """Per-file [covered, statements] from a subprocess that applies two schemas.
 
     The tracer starts before crawlutron is imported, so yoyo's exec_module'd
     migration modules are measured exactly as the battery measures them.
@@ -61,7 +80,12 @@ def _measured_migration_coverage() -> dict[str, list[int]]:
     proc = run_cmd(
         [sys.executable, "-c", _MEASURE_CODE],
         cwd=REPO_ROOT,
-        env={**os.environ, "PYTHONPATH": search_path, "CRAWLUTRON_MIGRATIONS_ROOT": str(_MIGRATIONS)},
+        env={
+            **os.environ,
+            "PYTHONPATH": search_path,
+            "CRAWLUTRON_MIGRATIONS_ROOT": str(_MIGRATIONS),
+            "CRAWLUTRON_DOOR_COV_SOURCES": json.dumps(_door_coverage_sources()),
+        },
         capture=True,
         check=True,
     )
@@ -89,6 +113,22 @@ def test_the_search_path_never_admits_the_working_directory() -> None:
         assert joined.endswith(expected_tail), joined
 
 
+def test_the_door_coverage_sources_include_the_migrations_path() -> None:
+    """Mutant: dropping the migrations flag reds this exact derived source list."""
+    sources = _door_coverage_sources()
+    assert sources == list(derived_sources()), sources
+    migrations = [path.relative_to(REPO_ROOT).as_posix() for path in yoyo_migration_dirs()]
+    assert migrations
+    assert all(path in sources for path in migrations), sources
+
+
+def test_every_coverage_consumer_uses_the_same_derived_source_list() -> None:
+    """Mutant: a Makefile or action disagreement with the helper reds this row."""
+    expected = derived_flags()
+    assert action_coverage_flags() == expected
+    assert makefile_coverage_flags() == expected
+
+
 def test_an_executed_migration_reports_its_real_coverage() -> None:
     """A migration the run applied measures above zero, and the rest measure zero."""
     modules = _migration_modules()
@@ -102,11 +142,24 @@ def test_an_executed_migration_reports_its_real_coverage() -> None:
         f"applied migration measured {applied_covered}/{applied_statements}: the tracer cannot see it"
     )
 
-    idle_covered, idle_statements = _ratio(measured, "0001_results_initial.py")
+    idle_covered, idle_statements = _ratio(measured, "0001_watches_initial.py")
     assert idle_statements > 0, "unapplied migration has no executable statements"
     assert idle_covered == 0, (
         f"unapplied migration measured {idle_covered}/{idle_statements}: credit without execution"
     )
+
+
+def test_applied_results_migrations_report_their_real_coverage() -> None:
+    """The results migrations the ledger adds execute and measure above zero."""
+    measured = _measured_migration_coverage()
+    for name in (
+        "0001_results_initial.py",
+        "0003_results_add_chunks.py",
+        "0004_results_retention_totals.py",
+    ):
+        covered, statements = _ratio(measured, name)
+        assert statements > 0, f"{name} has no executable statements"
+        assert covered > 0, f"{name} measured {covered}/{statements}: applied but not measured"
 
 
 def test_partial_coverage_proves_line_level_measurement() -> None:

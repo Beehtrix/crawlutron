@@ -436,10 +436,49 @@ def test_the_release_ref_expression_is_whitespace_normalized() -> None:
 
 
 def test_the_coverage_door_measures_every_declared_member() -> None:
-    """`--cov=crawlutron` does not narrow the surface: config `source_pkgs` still applies."""
+    """Mutant: a dropped migrations flag in any consumer reds this exact-set row."""
     import coverage
 
-    cov = coverage.Coverage(source=["crawlutron"], config_file=True)
+    from tests._coverage_contract import (
+        ACTION,
+        MAKEFILE,
+        PYPROJECT,
+        action_coverage_flags,
+        derived_flags,
+        derived_sources,
+        documented_coverage_command,
+        literal_cov_flags,
+        makefile_coverage_flags,
+    )
+
+    sources = derived_sources()
+    cov = coverage.Coverage(source=[sources[0]], config_file=True)
     assert len(cov.config.source_pkgs) >= 8, cov.config.source_pkgs
+    assert set(cov.config.source_pkgs) <= set(sources), cov.config.source_pkgs
     for member in ("crawlutron_cli", "crawlutron_mcp", "crawlutron_sdk", "safe_url"):
         assert member in cov.config.source_pkgs
+    expected = derived_flags()
+    assert action_coverage_flags() == expected
+    assert makefile_coverage_flags() == expected
+    assert not literal_cov_flags(read_file_text(ACTION))
+    assert not literal_cov_flags(read_file_text(MAKEFILE))
+    pyproject_text = read_file_text(PYPROJECT)
+    assert not literal_cov_flags(pyproject_text)
+    assert documented_coverage_command() == (
+        "python -m coverage run --branch --dynamic-context=test_function -m pytest -q "
+        "$(python -m scripts.coverage_source_pkgs --cov-args)"
+    )
+    assert "prints every consumer's --cov flags" in pyproject_text
+
+
+def test_the_coverage_docs_name_the_single_source_derivation() -> None:
+    """Mutant: stale copied flags or an undocumented recipe reds this doc-sync row."""
+    from tests._coverage_contract import PYPROJECT, literal_cov_flags
+
+    contributing = read_file_text(REPO_ROOT / "CONTRIBUTING.md")
+    assert "make coverage-report" in contributing
+    assert "scripts/coverage_source_pkgs.py" in contributing
+    governance = read_file_text(REPO_ROOT / "docs/architecture-governance.md")
+    assert "scripts/coverage_source_pkgs.py" in governance
+    assert "--cov-args" in governance
+    assert not literal_cov_flags(read_file_text(PYPROJECT))
