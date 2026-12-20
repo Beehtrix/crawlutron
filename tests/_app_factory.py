@@ -5,15 +5,91 @@ caller needs a real app, so the narrowing lives here once instead of per site.
 
 from __future__ import annotations
 
+import os
+import tempfile
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from fastapi import FastAPI
 from httpx import AsyncClient
 
+from scripts.walk_primitives import files_on_disk
+from tests.chokepoint_paths import REPO_ROOT
+
 if TYPE_CHECKING:
     from crawlutron.config.settings import CrawlerSettings
+
+
+def suite_scratch_roots() -> tuple[Path, ...]:
+    """Temp root plus the env-configured cache/log homes the suite may use."""
+    roots = [Path(tempfile.gettempdir()).resolve()]
+    cache_env = os.environ.get("CRAWLUTRON_CACHE_DIR")
+    if cache_env:
+        roots.append(Path(cache_env).resolve())
+    log_env = os.environ.get("CRAWLUTRON_LOG_FILE")
+    if log_env:
+        roots.append(Path(log_env).resolve().parent)
+    return tuple(roots)
+
+
+def _refuse_unscratch_path(context: str, field: str, raw: str) -> None:
+    """Refuse a full-app settings path that would write into the repository or elsewhere."""
+    target = Path(raw).expanduser().resolve()
+    repo = REPO_ROOT.resolve()
+    if target.is_relative_to(repo):
+        raise ValueError(
+            f"{context}: {field} {target} resolves inside the repository {repo}; "
+            "use tmp_path or the suite scratch dir"
+        )
+    roots = suite_scratch_roots()
+    if not any(target.is_relative_to(root) for root in roots):
+        allowed = ", ".join(str(root) for root in roots)
+        raise ValueError(
+            f"{context}: {field} {target} resolves outside the suite scratch roots ({allowed}); "
+            "use tmp_path or the suite scratch dir"
+        )
+
+
+def _checked_settings(settings: CrawlerSettings | None, context: str) -> CrawlerSettings:
+    """Resolve the effective settings and refuse repo or non-scratch cache/log paths."""
+    from crawlutron.config.settings_cache import get_cached_settings
+
+    effective = settings if settings is not None else get_cached_settings()
+    _refuse_unscratch_path(context, "cache_dir", effective.cache_dir)
+    _refuse_unscratch_path(context, "log_file", effective.log_file)
+    return effective
+
+
+def repo_artifact_snapshot() -> tuple[tuple[str, bool, int, int], ...]:
+    """Relative path, existence, mtime and size stamps for repo cache/ and logs/ trees."""
+    stamps: list[tuple[str, bool, int, int]] = []
+    for root_name in ("cache", "logs"):
+        root = REPO_ROOT / root_name
+        if not root.exists():
+            stamps.append((root_name, False, 0, 0))
+            continue
+        info = root.stat()
+        stamps.append((root_name, True, info.st_mtime_ns, info.st_size))
+        for path in files_on_disk(root, "*"):
+            entry_info = path.stat()
+            relative = path.relative_to(REPO_ROOT).as_posix()
+            stamps.append((relative, True, entry_info.st_mtime_ns, entry_info.st_size))
+    return tuple(stamps)
+
+
+def assert_settings_point_at(settings: CrawlerSettings, *, cache_dir: Path, log_file: Path) -> None:
+    """Assert settings carry the exact expected cache and log paths."""
+    assert Path(settings.cache_dir).resolve() == cache_dir.resolve()
+    assert Path(settings.log_file).resolve() == log_file.resolve()
+
+
+def checked_create_app(settings: CrawlerSettings | None = None) -> FastAPI:
+    """Create a fresh app through the scratch-path guard."""
+    from crawlutron_rest.main import create_app
+
+    return create_app(_checked_settings(settings, "create_app"))
 
 
 def service_app() -> FastAPI:
@@ -33,7 +109,7 @@ def fresh_app() -> FastAPI:
     """A NEWLY constructed app (create_app), not the cached module-level one."""
     from crawlutron_rest.main import create_app
 
-    return create_app()
+    return create_app(_checked_settings(None, "fresh_app"))
 
 
 def close_fresh_app(app: FastAPI) -> None:
@@ -61,7 +137,7 @@ async def serve_fresh_app(
     from crawlutron_rest.main import create_app
     from tests._async_harnesses import serve
 
-    app = create_app(settings)
+    app = create_app(_checked_settings(settings, "serve_fresh_app"))
     try:
         async with serve(app) as client:
             yield app, client
@@ -79,5 +155,6 @@ def wired_app(monkeypatch, tmp_path) -> FastAPI:
     from tests._lifespan_doubles import stub_heavy_teardown
 
     monkeypatch.setenv("CRAWLUTRON_CACHE_DIR", str(tmp_path))
+    monkeypatch.setenv("CRAWLUTRON_LOG_FILE", str(tmp_path / "crawlutron.log"))
     stub_heavy_teardown(monkeypatch)
-    return create_app()
+    return create_app(_checked_settings(None, "wired_app"))

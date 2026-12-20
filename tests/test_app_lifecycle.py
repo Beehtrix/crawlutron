@@ -27,7 +27,7 @@ def _booted_app(monkeypatch, *, workers: str | None = None, cookie_jar_path: str
 
     The fleet boot and shared database need a RUNNING service; written twice,
     the two setups drifted into being different."""
-    from crawlutron_rest import main as main_mod
+    from tests._app_factory import checked_create_app
 
     if workers is not None:
         monkeypatch.setenv("CRAWLUTRON_WORKERS", workers)
@@ -35,7 +35,7 @@ def _booted_app(monkeypatch, *, workers: str | None = None, cookie_jar_path: str
     if cookie_jar_path is not None:
         settings = dataclasses.replace(settings, cookie_jar_path=cookie_jar_path)
     stub_heavy_teardown(monkeypatch)
-    app = main_mod.create_app(settings)
+    app = checked_create_app(settings)
     track_booted_app(app)
     return app
 
@@ -373,13 +373,27 @@ class TestStoreShutdownClosesConnections:
         from crawlutron.config.settings import CrawlerSettings
         from crawlutron.storage.coordination_cookies import SharedCookieStore
         from crawlutron.transport.cookie_jar import CookieJar
-        from crawlutron_rest import main as main_mod
 
         settings = dataclasses.replace(
-            CrawlerSettings.from_mapping({"CRAWLUTRON_CACHE_DIR": str(tmp_path)}),
+            CrawlerSettings.from_mapping(
+                {
+                    "CRAWLUTRON_CACHE_DIR": str(tmp_path),
+                    "CRAWLUTRON_LOG_FILE": str(tmp_path / "crawlutron.log"),
+                }
+            ),
             cookie_persistence_enabled=True,
         )
-        app = main_mod.create_app(settings)
+        assert Path(settings.cache_dir).resolve() == tmp_path.resolve()
+        from tests._app_factory import (
+            assert_settings_point_at,
+            checked_create_app,
+            repo_artifact_snapshot,
+        )
+
+        assert_settings_point_at(settings, cache_dir=tmp_path, log_file=tmp_path / "crawlutron.log")
+        before = repo_artifact_snapshot()
+        app = checked_create_app(settings)
+        assert repo_artifact_snapshot() == before, "cookie-jar app build touched repo cache/logs"
         # Mirror the production ``_load_cookie_jar`` store through public doors.
         app.state.cookie_jar = CookieJar(SharedCookieStore(str(app.state.job_store.db_path)))
         return app

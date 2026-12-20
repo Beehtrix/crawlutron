@@ -1,14 +1,24 @@
-"""The stack's bind-mount dirs admit the container's non-root user (#2347).
-
-Docker creates a missing bind source root-owned, and the image's service runs
-as appuser, so its database could not be opened and the container crash-looped.
-"""
+"""Bind-mount dirs admit the container's non-root user; existing files are repaired too (#2347, #2456)."""
 
 from __future__ import annotations
 
+import inspect
+import os
+import stat
+import sys
 from pathlib import Path
 
+import pytest
+
+import tests.ci._egress_health as egress_health
+from crawlutron.config.file_read import read_bytes
+from scripts.walk_primitives import read_file_text
 from tests.ci._egress_health import BIND_MOUNTS, prepare_bind_mounts
+
+
+def _mode(path: Path) -> int:
+    """Permission bits of one path."""
+    return stat.S_IMODE(path.stat().st_mode)
 
 
 def test_bind_mount_dirs_are_created_writable(tmp_path: Path) -> None:
@@ -28,3 +38,200 @@ def test_bind_mount_dirs_are_repaired_when_present_read_only(tmp_path: Path) -> 
     prepare_bind_mounts(tmp_path)
     for name in BIND_MOUNTS:
         assert (tmp_path / name).stat().st_mode & 0o222 == 0o222
+        assert _mode(tmp_path / name) == 0o777
+
+
+@pytest.mark.parametrize("mode", [0o400, 0o600, 0o644])
+def test_existing_files_become_world_writable_with_bytes_preserved(tmp_path: Path, mode: int) -> None:
+    """Kills skip-files and wrong-mode mutants: runner-owned files become 0666 untouched in content."""
+    cache = tmp_path / "cache"
+    logs = tmp_path / "logs"
+    cache.mkdir()
+    logs.mkdir()
+    database = cache / "crawler.db"
+    wal = cache / "crawler.db-wal"
+    log = logs / "crawlutron.jsonl"
+    database.write_bytes(b"sqlite-wal-bytes")
+    wal.write_bytes(b"wal-frames")
+    log.write_text("log line\n", encoding="utf-8")
+    for path in (database, wal, log):
+        path.chmod(mode)
+    prepare_bind_mounts(tmp_path)
+    assert read_bytes(database) == b"sqlite-wal-bytes"
+    assert read_bytes(wal) == b"wal-frames"
+    assert read_file_text(log) == "log line\n"
+    for path in (database, wal, log):
+        assert _mode(path) == 0o666
+
+
+def test_nested_directories_and_files_inside_mounts_are_repaired(tmp_path: Path) -> None:
+    """Kills top-level-only mutants: nested dirs become 0777 and nested files 0666."""
+    nested_dir = tmp_path / "cache" / "nested"
+    nested_dir.mkdir(parents=True)
+    nested_dir.chmod(0o700)
+    nested_file = nested_dir / "entry.bin"
+    nested_file.write_bytes(b"payload")
+    nested_file.chmod(0o600)
+    prepare_bind_mounts(tmp_path)
+    assert _mode(nested_dir) == 0o777
+    assert _mode(nested_file) == 0o666
+    assert read_bytes(nested_file) == b"payload"
+
+
+def test_symlink_entry_target_is_left_untouched(tmp_path: Path) -> None:
+    """Kills the follow-symlink mutant: a link inside cache must not chmod its target."""
+    outside = tmp_path / "outside.txt"
+    outside.write_bytes(b"secret")
+    outside.chmod(0o600)
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    link = cache / "linked.txt"
+    link.symlink_to(outside)
+    sibling = cache / "sibling.db"
+    sibling.write_bytes(b"db")
+    sibling.chmod(0o644)
+    prepare_bind_mounts(tmp_path)
+    assert link.is_symlink()
+    assert _mode(outside) == 0o600
+    assert read_bytes(outside) == b"secret"
+    assert _mode(sibling) == 0o666
+
+
+def test_non_regular_entry_is_left_untouched(tmp_path: Path) -> None:
+    """A FIFO entry is neither a file nor a dir; repair leaves its mode untouched."""
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    fifo = cache / "pipe.fifo"
+    os.mkfifo(fifo, 0o600)
+    fifo.chmod(0o600)
+    prepare_bind_mounts(tmp_path)
+    assert stat.S_ISFIFO(fifo.lstat().st_mode)
+    assert _mode(fifo) == 0o600
+
+
+def test_symlink_mount_path_is_not_followed(tmp_path: Path) -> None:
+    """Documented skip contract row: cache -> external dir stays untouched and still a link."""
+    external = tmp_path / "external"
+    external.mkdir()
+    external.chmod(0o700)
+    database = external / "crawler.db"
+    database.write_bytes(b"db")
+    database.chmod(0o600)
+    (tmp_path / "cache").symlink_to(external)
+    prepare_bind_mounts(tmp_path)
+    assert (tmp_path / "cache").is_symlink()
+    assert _mode(external) == 0o700
+    assert _mode(database) == 0o600
+
+
+def _budget_refusal(root: Path, monkeypatch, limit: int) -> str:
+    """Run mount repair with a patched budget and return the exact RuntimeError message."""
+    monkeypatch.setattr(egress_health, "BIND_MOUNT_ENTRY_LIMIT", limit)
+    with pytest.raises(RuntimeError) as caught:
+        prepare_bind_mounts(root)
+    return str(caught.value)
+
+
+def test_entry_budget_refuses_oversized_mount_tree(tmp_path: Path, monkeypatch) -> None:
+    """Kills unbounded-walk and detail mutants: exact RuntimeError names mount and limit."""
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    for index in range(3):
+        (cache / f"file-{index}").write_bytes(b"x")
+    assert _budget_refusal(tmp_path, monkeypatch, 2) == f"bind mount {cache} exceeds 2 entries"
+
+
+def test_nested_two_directory_total_budget_counts_across_directories(tmp_path: Path, monkeypatch) -> None:
+    """Kills per-directory seen-reset mutant: budget spans cache/ and cache/nested/."""
+    cache = tmp_path / "cache"
+    nested = cache / "nested"
+    nested.mkdir(parents=True)
+    cache_file = cache / "cache-file"
+    cache_file.write_bytes(b"a")
+    cache_file.chmod(0o600)
+    nested_file = nested / "nested-file"
+    nested_file.write_bytes(b"b")
+    nested_file.chmod(0o600)
+    assert _budget_refusal(tmp_path, monkeypatch, 2) == f"bind mount {cache} exceeds 2 entries"
+    assert _mode(cache_file) == 0o666
+    assert _mode(nested) == 0o777
+    assert _mode(nested_file) == 0o600
+
+
+def test_budget_failure_repairs_only_entries_within_budget(tmp_path: Path, monkeypatch) -> None:
+    """Kills chmod-before-limit mutant: the entry tripping the budget stays unrepaired."""
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    files = [cache / f"file-{index}" for index in range(3)]
+    for path in files:
+        path.write_bytes(b"x")
+        path.chmod(0o600)
+    assert _budget_refusal(tmp_path, monkeypatch, 2) == f"bind mount {cache} exceeds 2 entries"
+    assert sorted(_mode(path) for path in files) == [0o600, 0o666, 0o666]
+
+
+@pytest.mark.skipif(
+    sys.platform == "darwin", reason="APFS rejects non-UTF-8 filenames with EILSEQ; Linux CI covers this row"
+)
+def test_non_utf8_filename_is_repaired(tmp_path: Path) -> None:
+    """Surrogate-escaped non-UTF-8 entry names are repaired without a decode failure."""
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    raw_path = os.fsencode(cache) + b"/bad-\xff.bin"
+    path = Path(os.fsdecode(raw_path))
+    path.write_bytes(b"x")
+    path.chmod(0o600)
+    prepare_bind_mounts(tmp_path)
+    assert _mode(path) == 0o666
+    assert read_bytes(path) == b"x"
+
+
+def test_regular_file_at_mount_path_is_refused_with_named_error(tmp_path: Path) -> None:
+    """Kills the FileExistsError-at-mkdir mutant: a regular file at cache/ is named."""
+    cache = tmp_path / "cache"
+    cache.write_bytes(b"not-a-dir")
+    cache.chmod(0o600)
+    with pytest.raises(NotADirectoryError) as caught:
+        prepare_bind_mounts(tmp_path)
+    assert str(caught.value) == f"bind mount path {cache} is not a directory"
+    assert _mode(cache) == 0o600
+    assert read_bytes(cache) == b"not-a-dir"
+
+
+def test_unreadable_directory_fails_loud_with_named_error(tmp_path: Path, monkeypatch) -> None:
+    """Kills silent-skip and raw-PermissionError mutants: scandir refusal names mount and dir."""
+    cache = tmp_path / "cache"
+    nested = cache / "blocked"
+    nested.mkdir(parents=True)
+    real_scandir = egress_health.scandir
+
+    def refuse(path):
+        if Path(path) == nested:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(egress_health, "scandir", refuse)
+    with pytest.raises(RuntimeError) as caught:
+        prepare_bind_mounts(tmp_path)
+    assert str(caught.value) == f"bind mount {cache} cannot read {nested}: PermissionError"
+
+
+def test_unreadable_nested_directory_mode_is_repaired_before_descent(tmp_path: Path) -> None:
+    """An owner-held 0000 nested dir is chmodded 0777 before its entries are walked."""
+    nested = tmp_path / "cache" / "locked"
+    nested.mkdir(parents=True)
+    entry = nested / "entry.bin"
+    entry.write_bytes(b"x")
+    entry.chmod(0o600)
+    nested.chmod(0o000)
+    prepare_bind_mounts(tmp_path)
+    assert _mode(nested) == 0o777
+    assert _mode(entry) == 0o666
+
+
+def test_default_entry_limit_keeps_headroom_over_content_cache_default() -> None:
+    """Pins the chosen bound at exactly 5x ContentCache's 10,000-entry default."""
+    from crawlutron.transport.content_cache import ContentCache
+
+    default = inspect.signature(ContentCache).parameters["max_entries"].default
+    assert egress_health.BIND_MOUNT_ENTRY_LIMIT == default * 5
