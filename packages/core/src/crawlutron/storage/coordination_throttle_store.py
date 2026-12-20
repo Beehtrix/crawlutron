@@ -6,6 +6,8 @@ reclaimed, so churn cannot reset an active bucket into a fresh budget.
 
 from __future__ import annotations
 
+import math
+
 from crawlutron.storage.coordination_store import CoordinationStore, atwin
 from crawlutron.storage.migrations.manifest import StoreSchema
 from crawlutron.storage.safe_db import (
@@ -149,7 +151,13 @@ class CoordinationThrottleStore(CoordinationStore):
                 ).fetchone()
             if row is None:
                 return False, 0.0
-            cooldown_until = float(row[0] or 0.0)
+            raw = row[0]
+            # cooldown_until is NOT NULL in the throttle-bucket schema, so this NULL arm is
+            # schema-unreachable; 0.0 keeps the sibling _key_failure_state coercion shape.
+            try:
+                cooldown_until = 0.0 if raw is None else stored_number(raw, "cooldown_until", float)
+            except ValueError:
+                cooldown_until = math.inf
             if read_data_version(self._conn) == version:
                 with txn_write(self._conn, owner="coordination_throttle_store.check_key_bucket"):
                     self._conn.execute(
