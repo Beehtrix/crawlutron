@@ -9,8 +9,11 @@ from __future__ import annotations
 import ast
 import pathlib
 
-from tests._walk_primitives import canonical_tree, declared_root_files, parsed_source
+import pytest
+
+from tests._walk_primitives import canonical_tree, declared_root_files, parsed_source, trees_under
 from tests.chokepoint_paths import REPO_ROOT
+from tests.invariants._cache_walk_probe import assert_rule_scope_reuses_warm_trees, spy_path_reads
 from tests.rules import Registry, Rule
 
 _SCRIPTS = REPO_ROOT / "scripts"
@@ -73,9 +76,11 @@ def _live_imports() -> dict[str, frozenset[str]]:
 
 
 def _scripts_trees(*, exclude: frozenset[str] = frozenset()) -> tuple[tuple[pathlib.Path, ast.Module], ...]:
-    """Every scripts module with its canonical tree; no owner file is exempt."""
+    """Every declared scripts module with its canonical tree; no owner file is exempt."""
     del exclude
-    return tuple((path, canonical_tree(path)) for path in declared_root_files("scripts"))
+    paths = declared_root_files("scripts")
+    trees = dict(trees_under(_SCRIPTS))
+    return tuple((path, trees[path]) for path in paths)
 
 
 def _unledgered_imports(tree: ast.Module, path: pathlib.Path) -> list[str]:
@@ -139,6 +144,21 @@ def test_a_local_relative_import_is_not_a_test_tree_import() -> None:
     """QUIET: ``from . import x`` carries no module name, and a sibling is not ``tests``."""
     relative = parsed_source("from . import helpers\nfrom tests_helpers import gate\n")
     assert not _test_tree_imports(relative)
+
+
+def test_scripts_scope_reuses_warm_trees_without_rereading(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Kills restoring canonical_tree in scripts scope: a repeat rule walk reads no file."""
+    import scripts.walk_primitives as door
+
+    door.clear_tree_cache()
+    reads = spy_path_reads(monkeypatch)
+    rule = SCRIPTS_IMPORT_BOUNDARY
+    try:
+        assert_rule_scope_reuses_warm_trees(rule.name, rule.surface, rule.trees, reads)
+    finally:
+        door.clear_tree_cache()
 
 
 def test_a_builtin_dunder_import_is_detected() -> None:

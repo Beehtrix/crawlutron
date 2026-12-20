@@ -11,7 +11,7 @@ import pathlib
 from collections.abc import Iterator
 from functools import lru_cache
 
-from tests._walk_primitives import canonical_tree
+from tests._walk_primitives import trees_under
 from tests.chokepoint_paths import REPO_ROOT
 
 __all__ = [
@@ -181,8 +181,11 @@ def suite_paths() -> tuple[pathlib.Path, ...]:
 
 @lru_cache(maxsize=4)
 def suite_trees() -> tuple[tuple[pathlib.Path, ast.Module], ...]:
-    """One shared read-only tree per module under tests/**; derived once, read everywhere."""
-    return tuple((path, canonical_tree(path)) for path in suite_paths())
+    """One shared read-only tree per module in ``suite_paths()``; warm via ``trees_under``.
+
+    This registered lru cache retains its tuple until scoped reset."""
+    trees = dict(trees_under(REPO_ROOT / "tests"))
+    return tuple((path, trees[path]) for path in suite_paths())
 
 
 def single_target_assigns(tree: ast.Module) -> Iterator[tuple[str, ast.Assign]]:
