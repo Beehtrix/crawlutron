@@ -1656,6 +1656,7 @@ graph LR
     css_match --> html_dom
     css_select --> _select_common
     css_select --> safe_regex
+    deadline --> limits
     formats --> html_pass
     formats --> limits
     formats --> crawlutron_extract_models
@@ -1700,14 +1701,19 @@ graph LR
     links --> _html_common
     links --> limits
     office --> limits
+    office --> office_frame
     office --> office_notes
-    office --> office_zip
-    office --> pdf_inflate
     office --> safe_regex
+    office_frame --> deadline
+    office_frame --> limits
+    office_frame --> office_zip
+    office_frame --> pdf_inflate
+    office_notes --> deadline
     office_notes --> safe_regex
     pagination --> _html_common
     pdf_inflate --> limits
     pdf_interpreter --> pdfminer
+    pdf_pass --> deadline
     pdf_pass --> limits
     pdf_pass --> pdf_inflate
     pdf_pass --> pdf_interpreter
