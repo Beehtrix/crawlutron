@@ -6,14 +6,29 @@ import inspect
 import os
 import stat
 import sys
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import pytest
+import yaml
 
-import tests.ci._egress_health as egress_health
+import tests.ci._egress_mounts as egress_mounts
 from crawlutron.config.file_read import read_bytes
-from scripts.walk_primitives import read_file_text
-from tests.ci._egress_health import BIND_MOUNTS, prepare_bind_mounts
+from scripts.walk_primitives import discovered_files, read_file_text
+from tests._release_git import git_env
+from tests._subprocess_helpers import run_cmd
+from tests.chokepoint_paths import REPO_ROOT
+from tests.ci._egress_mounts import (
+    BIND_MOUNTS,
+    COMPOSE_CACHE_DIR_ENV,
+    COMPOSE_LOGS_DIR_ENV,
+    ContainerTarget,
+    bind_mount_env,
+    prepare_bind_mounts,
+    refuse_checkout_mount_root,
+    scratch_mount_targets,
+    stack_mount_env,
+)
 
 
 def _mode(path: Path) -> int:
@@ -126,7 +141,7 @@ def test_symlink_mount_path_is_not_followed(tmp_path: Path) -> None:
 
 def _budget_refusal(root: Path, monkeypatch, limit: int) -> str:
     """Run mount repair with a patched budget and return the exact RuntimeError message."""
-    monkeypatch.setattr(egress_health, "BIND_MOUNT_ENTRY_LIMIT", limit)
+    monkeypatch.setattr(egress_mounts, "BIND_MOUNT_ENTRY_LIMIT", limit)
     with pytest.raises(RuntimeError) as caught:
         prepare_bind_mounts(root)
     return str(caught.value)
@@ -203,14 +218,14 @@ def test_unreadable_directory_fails_loud_with_named_error(tmp_path: Path, monkey
     cache = tmp_path / "cache"
     nested = cache / "blocked"
     nested.mkdir(parents=True)
-    real_scandir = egress_health.scandir
+    real_scandir = egress_mounts.scandir
 
     def refuse(path):
         if Path(path) == nested:
             raise PermissionError(13, "Permission denied", str(path))
         return real_scandir(path)
 
-    monkeypatch.setattr(egress_health, "scandir", refuse)
+    monkeypatch.setattr(egress_mounts, "scandir", refuse)
     with pytest.raises(RuntimeError) as caught:
         prepare_bind_mounts(tmp_path)
     assert str(caught.value) == f"bind mount {cache} cannot read {nested}: PermissionError"
@@ -234,4 +249,245 @@ def test_default_entry_limit_keeps_headroom_over_content_cache_default() -> None
     from crawlutron.transport.content_cache import ContentCache
 
     default = inspect.signature(ContentCache).parameters["max_entries"].default
-    assert egress_health.BIND_MOUNT_ENTRY_LIMIT == default * 5
+    assert egress_mounts.BIND_MOUNT_ENTRY_LIMIT == default * 5
+
+
+def test_bind_mount_env_routes_app_mounts_into_scratch(tmp_path: Path) -> None:
+    """Kills repo-relative and swapped-root mutants: env points under scratch, never the checkout."""
+    env = bind_mount_env(tmp_path)
+    assert env == {
+        COMPOSE_CACHE_DIR_ENV: str(tmp_path / "cache"),
+        COMPOSE_LOGS_DIR_ENV: str(tmp_path / "logs"),
+    }
+    for raw in env.values():
+        target = Path(raw).resolve()
+        assert target.is_relative_to(tmp_path.resolve())
+        assert not target.is_relative_to(REPO_ROOT.resolve())
+
+
+def test_stack_mount_env_prepares_scratch_mounts_and_keeps_base_env(tmp_path: Path) -> None:
+    """Kills dropped-prepare and precedence mutants: scratch mounts and empty port win over base."""
+    base = {
+        "PATH": "/bin",
+        "COMPOSE_HOST_PORT": "9999",
+        COMPOSE_CACHE_DIR_ENV: str(REPO_ROOT / "cache"),
+        COMPOSE_LOGS_DIR_ENV: str(REPO_ROOT / "logs"),
+    }
+    env = stack_mount_env(tmp_path, base)
+    assert env == {
+        "PATH": "/bin",
+        "COMPOSE_HOST_PORT": "",
+        COMPOSE_CACHE_DIR_ENV: str(tmp_path / "cache"),
+        COMPOSE_LOGS_DIR_ENV: str(tmp_path / "logs"),
+    }
+    for name in BIND_MOUNTS:
+        mount = tmp_path / name
+        assert mount.is_dir()
+        assert _mode(mount) == 0o777
+
+
+def test_base_compose_bind_mounts_are_scratch_relocatable() -> None:
+    """Kills literal repo-volume mutants: base compose binds the scratch interpolation vars."""
+    document = yaml.safe_load(read_file_text(REPO_ROOT / "docker-compose.yml"))
+    volumes = document["services"]["crawlutron"]["volumes"]
+    assert volumes == [
+        f"${{{COMPOSE_LOGS_DIR_ENV}:-./logs}}:/app/logs",
+        f"${{{COMPOSE_CACHE_DIR_ENV}:-./cache}}:/app/cache",
+    ]
+
+
+def _assert_checkout_refused(root: Path) -> None:
+    """Assert stack_mount_env and prepare_bind_mounts refuse root with the exact message."""
+    for call in (lambda: stack_mount_env(root, {}), lambda: prepare_bind_mounts(root)):
+        with pytest.raises(ValueError) as caught:
+            call()
+        assert str(caught.value) == f"egress bind mounts must live outside the checkout: {root}"
+
+
+def test_checkout_mount_root_is_refused_before_preparing(monkeypatch, tmp_path: Path) -> None:
+    """Kills removed-guard mutants: checkout, nested, relative and symlink roots refuse cleanly."""
+    nested = REPO_ROOT / "tmp" / f"egress-mounts-refused-{tmp_path.name}"
+    relative = Path("tmp") / f"egress-mounts-refused-rel-{tmp_path.name}"
+    alias = tmp_path / "alias"
+    alias.symlink_to(REPO_ROOT)
+    prefix = REPO_ROOT.with_name(REPO_ROOT.name + "-sibling-absent")
+    cache_before = (REPO_ROOT / "cache").exists()
+    logs_before = (REPO_ROOT / "logs").exists()
+    assert not nested.exists() and not (REPO_ROOT / relative).exists() and not prefix.exists()
+    for name in ("cache", "logs", "tmp"):
+        assert not (tmp_path / name).exists()
+
+    monkeypatch.chdir(REPO_ROOT)
+    for root in (REPO_ROOT, nested, relative, alias):
+        _assert_checkout_refused(root)
+    refuse_checkout_mount_root(prefix)
+    refuse_checkout_mount_root(tmp_path)
+
+    assert not nested.exists()
+    assert not (REPO_ROOT / relative).exists()
+    assert not prefix.exists()
+    assert (REPO_ROOT / "cache").exists() == cache_before
+    assert (REPO_ROOT / "logs").exists() == logs_before
+    assert alias.is_symlink()
+    for name in ("cache", "logs", "tmp"):
+        assert not (tmp_path / name).exists()
+
+
+def test_samefile_oserror_refuses_checkout_mounts_without_creating_dirs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Kills checkout-contains-oserror-swallowed: PermissionError refuses before mkdir."""
+    root = tmp_path / "mounts"
+
+    def refuse(_left: Path, _right: Path) -> bool:
+        raise PermissionError(13, "Permission denied", str(root))
+
+    monkeypatch.setattr(egress_mounts, "samefile", refuse, raising=False)
+    with pytest.raises(ValueError) as caught:
+        prepare_bind_mounts(root)
+    assert str(caught.value) == f"egress bind mounts must live outside the checkout: {root}"
+    assert not root.exists()
+
+
+def _assert_probe_refusal(root: Path, install: Callable[[], None]) -> None:
+    """Install one path-method refusal seam and assert prepare_bind_mounts refuses with no dirs."""
+    install()
+    with pytest.raises(ValueError) as caught:
+        prepare_bind_mounts(root)
+    assert str(caught.value) == f"egress bind mounts must live outside the checkout: {root}"
+    assert not os.path.lexists(root)
+
+
+def test_checkout_probe_resolve_permission_error_refuses_without_creating_dirs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Kills checkout-probe-partial-guard resolve mutant: PermissionError refuses before mkdir."""
+    root = tmp_path / "mounts"
+    real_resolve = Path.resolve
+
+    def refuse(self: Path, strict: bool = False) -> Path:
+        if self == root:
+            raise PermissionError(13, "Permission denied", str(self))
+        return real_resolve(self, strict=strict)
+
+    _assert_probe_refusal(root, lambda: monkeypatch.setattr(Path, "resolve", refuse))
+
+
+def test_checkout_probe_exists_permission_error_refuses_without_creating_dirs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Kills checkout-probe-partial-guard exists mutant: PermissionError refuses before mkdir."""
+    root = tmp_path / "mounts"
+    real_exists = Path.exists
+
+    def refuse(self: Path, *, follow_symlinks: bool = True) -> bool:
+        real_exists(self, follow_symlinks=follow_symlinks)
+        raise PermissionError(13, "Permission denied", str(self))
+
+    _assert_probe_refusal(root, lambda: monkeypatch.setattr(Path, "exists", refuse))
+
+
+_CASE_INSENSITIVE_ALIAS = Path(str(REPO_ROOT).lower())
+
+
+@pytest.mark.skipif(
+    not _CASE_INSENSITIVE_ALIAS.exists(),
+    reason="checkout volume is case-sensitive (Linux); case-insensitive CI covers this row",
+)
+def test_case_insensitive_checkout_alias_is_refused_when_volume_is_insensitive() -> None:
+    """Kills case-sensitive containment mutants on case-insensitive volumes; skipped on Linux."""
+    alias = _CASE_INSENSITIVE_ALIAS
+    assert alias.samefile(REPO_ROOT)
+    for root in (alias, alias / "tmp" / "egress-mounts-never-created"):
+        _assert_checkout_refused(root)
+
+
+def _compose_documents(root: Path) -> dict[str, object]:
+    """Load discovered compose files keyed by their relative POSIX path."""
+    compose_files = discovered_files(root, "docker-compose*.yml")
+    assert compose_files, "no compose file discovered"
+    return {path.relative_to(root).as_posix(): yaml.safe_load(read_file_text(path)) for path in compose_files}
+
+
+def test_every_compose_app_mount_uses_scratch_interpolation() -> None:
+    """Kills literal-volume mutants in every compose layer, dev included."""
+    expected = frozenset({ContainerTarget.parse("/app/logs"), ContainerTarget.parse("/app/cache")})
+    documents = _compose_documents(REPO_ROOT)
+    assert scratch_mount_targets(documents) == expected
+
+
+def _write_compose_document(path: Path, volumes: Sequence[object]) -> None:
+    """Write one minimal compose document with the given app volumes."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    document = {"services": {"app": {"image": "busybox", "volumes": list(volumes)}}}
+    path.write_text(yaml.safe_dump(document), encoding="utf-8")
+
+
+def _commit_compose_tree(root: Path) -> None:
+    """Make root a git-bearing repo so discovery exercises its git branch."""
+    commands = (
+        ["git", "init", str(root)],
+        ["git", "-C", str(root), "add", "-A"],
+        [
+            "git",
+            "-C",
+            str(root),
+            "-c",
+            "user.email=test@example.invalid",
+            "-c",
+            "user.name=test",
+            "commit",
+            "-m",
+            "compose tree",
+        ],
+    )
+    for command in commands:
+        done = run_cmd(command, env=git_env())
+        assert done.returncode == 0, done.stderr
+
+
+_NESTED_COMPLIANT = ["${COMPOSE_LOGS_DIR:-./logs}:/app/logs", "${COMPOSE_CACHE_DIR:-./cache}:/app/cache"]
+_NESTED_VIOLATING = ["./logs:/app/logs", "${COMPOSE_CACHE_DIR:-./cache}:/app/cache"]
+
+
+@pytest.mark.parametrize(
+    ("root_volumes", "nested_volumes", "expected_error"),
+    [
+        (
+            _NESTED_VIOLATING,
+            _NESTED_COMPLIANT,
+            "docker-compose.yml: service 'app' volumes[0]: /app/logs binds './logs', "
+            "not '${COMPOSE_LOGS_DIR:-./logs}'",
+        ),
+        (
+            _NESTED_COMPLIANT,
+            _NESTED_VIOLATING,
+            "nested/docker-compose.yml: service 'app' volumes[0]: /app/logs binds './logs', "
+            "not '${COMPOSE_LOGS_DIR:-./logs}'",
+        ),
+    ],
+    ids=["root-violates-nested-compliant", "nested-violates-root-compliant"],
+)
+def test_compose_document_keys_keep_duplicate_basenames_distinct_while_violating(
+    tmp_path: Path, root_volumes: list[object], nested_volumes: list[object], expected_error: str
+) -> None:
+    """Kills duplicate-basename and git-pathspec-root-only mutants: exact relative keys name the layer."""
+    _write_compose_document(tmp_path / "docker-compose.yml", root_volumes)
+    _write_compose_document(tmp_path / "nested" / "docker-compose.yml", nested_volumes)
+    _commit_compose_tree(tmp_path)
+    documents = _compose_documents(tmp_path)
+    assert set(documents) == {"docker-compose.yml", "nested/docker-compose.yml"}
+    with pytest.raises(AssertionError) as caught:
+        scratch_mount_targets(documents)
+    assert str(caught.value) == expected_error
+
+
+def test_compose_document_keys_keep_duplicate_basenames_distinct_when_compliant(tmp_path: Path) -> None:
+    """Kills duplicate-basename and git-pathspec-root-only mutants: exact nested relative keys validate."""
+    _write_compose_document(tmp_path / "docker-compose.yml", _NESTED_COMPLIANT)
+    _write_compose_document(tmp_path / "nested" / "docker-compose.yml", _NESTED_COMPLIANT)
+    _commit_compose_tree(tmp_path)
+    documents = _compose_documents(tmp_path)
+    assert set(documents) == {"docker-compose.yml", "nested/docker-compose.yml"}
+    expected = frozenset({ContainerTarget.parse("/app/logs"), ContainerTarget.parse("/app/cache")})
+    assert scratch_mount_targets(documents) == expected
