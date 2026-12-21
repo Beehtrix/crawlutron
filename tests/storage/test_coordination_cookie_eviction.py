@@ -15,6 +15,13 @@ import pytest
 
 from crawlutron.storage import coordination_cookies
 from crawlutron.storage.coordination_cookies import CookiePersistenceRefused, SharedCookieStore
+from tests._cookie_helpers import (
+    BOUNDED_LOAD_CAP,
+    SLOT_CAP,
+    assert_oversized_load_bounded,
+    assert_slot_capped_with_newest,
+    seed_slot_pair,
+)
 
 
 def test_merge_keeps_newest_host_at_capacity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -47,25 +54,16 @@ def test_merge_evicts_the_least_recently_used_host(tmp_path: Path, monkeypatch: 
         assert set(store.slots_for_namespace("")) == {"a.example", "c.example"}
 
 
-def _slot_bytes(store: SharedCookieStore, namespace: str, host: str) -> int:
-    """One slot's stored JSON size in bytes, read back through the store."""
-    return len(json.dumps(store.load(namespace, host)).encode("utf-8"))
-
-
 def test_merge_bounds_one_slot_to_the_byte_cap(tmp_path: Path) -> None:
     """Hostile Set-Cookie output cannot grow a slot past its byte cap (#1026).
 
     The newest cookie wins the budget: the older oversized slot is evicted.
     """
     with closing(
-        SharedCookieStore(tmp_path / "cookies.db", encryption_key="test-cookie-key", max_slot_bytes=400)
+        SharedCookieStore(tmp_path / "cookies.db", encryption_key="test-cookie-key", max_slot_bytes=SLOT_CAP)
     ) as store:
-        store.merge("", "example.com", {"old": "x" * 200})
-
-        store.merge("", "example.com", {"new": "y" * 200})
-
-        assert _slot_bytes(store, "", "example.com") <= 400
-        assert "new" in store.load("", "example.com")
+        seed_slot_pair(store)
+        assert_slot_capped_with_newest(store, SLOT_CAP)
 
 
 def test_merge_refuses_a_cookie_larger_than_the_slot_cap(tmp_path: Path) -> None:
@@ -92,12 +90,11 @@ def test_load_bounds_an_oversized_directly_inserted_slot_and_reports_it(tmp_path
         writer.merge("", "example.com", {"huge": "z" * 1000})
 
     with closing(
-        SharedCookieStore(tmp_path / "cookies.db", encryption_key="test-cookie-key", max_slot_bytes=100)
+        SharedCookieStore(
+            tmp_path / "cookies.db", encryption_key="test-cookie-key", max_slot_bytes=BOUNDED_LOAD_CAP
+        )
     ) as store:
-        result = store.load("", "example.com")
-
-        assert len(json.dumps(result).encode("utf-8")) <= 100
-        assert store.last_load_bounded is True
+        assert_oversized_load_bounded(store, BOUNDED_LOAD_CAP)
 
 
 def test_load_within_budget_does_not_set_bounded_flag(tmp_path: Path) -> None:
@@ -235,14 +232,18 @@ def test_the_stored_frame_carries_no_unused_bytes(tmp_path: Path) -> None:
     assert len(base64.b64decode(row[0])) == 53 + plaintext_len
 
 
+def _merge_session_and_theme(store) -> None:
+    store.merge("", "example.com", {"session": "SECRET123"})
+    store.merge("", "example.com", {"theme": "dark"})
+
+
 def test_merge_without_a_key_succeeds_unpersisted_and_counts_the_refusal(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     """An unconfigured key costs the cookie, never the request: no raise, no row (#1531)."""
     with closing(SharedCookieStore(tmp_path / "cookies.db")) as store:
         with caplog.at_level(logging.WARNING):
-            store.merge("", "example.com", {"session": "SECRET123"})
-            store.merge("", "example.com", {"theme": "dark"})
+            _merge_session_and_theme(store)
 
         assert store.load("", "example.com") == {}
         assert store.refused_writes == 2
@@ -262,8 +263,7 @@ def test_every_refused_write_reaches_the_observer_not_only_the_first(tmp_path: P
     with closing(
         SharedCookieStore(tmp_path / "cookies.db", on_refused_write=lambda: seen.append(1))
     ) as store:
-        store.merge("", "example.com", {"session": "SECRET123"})
-        store.merge("", "example.com", {"theme": "dark"})
+        _merge_session_and_theme(store)
 
         assert store.refused_writes == 2
         assert len(seen) == 2, seen

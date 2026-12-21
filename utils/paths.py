@@ -15,6 +15,7 @@ from types import MappingProxyType, ModuleType
 from typing import TYPE_CHECKING
 
 from utils.git import run_git
+from utils.hatch_wheel import hatch_wheel_target
 
 if TYPE_CHECKING:
     SCAN_ROOTS: tuple[str, ...]
@@ -183,7 +184,9 @@ def _member_import_packages(base: pathlib.Path, member: str) -> tuple[str, ...]:
             table = tomllib.load(handle)
     except tomllib.TOMLDecodeError:
         return ()
-    wheel = table.get("tool", {}).get("hatch", {}).get("build", {}).get("targets", {}).get("wheel", {})
+    wheel = hatch_wheel_target(table)
+    if wheel is None:
+        return ()
     packages = wheel.get("packages")
     if not isinstance(packages, list):
         return ()

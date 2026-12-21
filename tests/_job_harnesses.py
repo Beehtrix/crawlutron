@@ -60,6 +60,10 @@ from tests._result_builders import engine_result
 #: the SAME loop has already scheduled, and such a task either runs on the next turn or never.
 STORE_HANG_GUARD_SECONDS = 30.0
 
+#: The service suites' common crawl root and declared policy.
+SERVICE_ROOT_URL = "http://example.test/root"
+SERVICE_POLICY: dict[str, JsonValue] = {"limits": {"max_depth": 0, "max_pages": 0, "respect_robots": False}}
+
 
 #: The statuses a job settles in, as the store spells them.
 _SETTLED_STATUSES = frozenset(status.value for status in TERMINAL_STATUSES)
@@ -127,6 +131,19 @@ def scripted_engine(monkeypatch, target, scripted: ScriptedExecute) -> None:
         return await scripted(payload_dict, settings=settings, shutdown_event=shutdown_event)
 
     monkeypatch.setattr(target, "execute_crawl", _execute)
+
+
+class _RealStoreProxy:
+    """A real store proxy delegating close and unknown attributes to its store."""
+
+    _real: JobStore
+
+    def close(self) -> None:
+        """Own nothing: the real store's life belongs to the test that built it."""
+        self._real.close()
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._real, name)
 
 
 class ScriptedExecute:
@@ -320,7 +337,28 @@ def arm_claim_then_shutdown(monkeypatch, store, shutdown) -> None:
     monkeypatch.setattr(store, "aset_status", claim_then_shutdown)
 
 
+def arm_first_claim_then_shutdown(monkeypatch, store, shutdown, *, on_later=None) -> None:
+    """Wrap status writes: the first claim sets shutdown; later writes route through on_later."""
+    real_status = store.aset_status
+    calls = 0
+
+    async def _status(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            claimed = await real_status(*args, **kwargs)
+            shutdown.set()
+            return claimed
+        if on_later is not None:
+            return await on_later(real_status, *args, **kwargs)
+        return await real_status(*args, **kwargs)
+
+    monkeypatch.setattr(store, "aset_status", _status)
+
+
 __all__ = [
+    "SERVICE_POLICY",
+    "SERVICE_ROOT_URL",
     "ScriptedExecute",
     "_create_api_job",
     "_execution_payload",
@@ -331,6 +369,7 @@ __all__ = [
     "_wait_status",
     "_wait_until",
     "arm_claim_then_shutdown",
+    "arm_first_claim_then_shutdown",
     "assert_settled",
     "drive_job",
     "frontier",
@@ -356,3 +395,22 @@ __all__ = [
     "submit_blocked_job",
     "write_row_policy",
 ]
+
+
+def pause_claimed(job_store, job):
+    """Move a PENDING job through RUNNING to PAUSED, asserting both transitions."""
+    assert job_store.set_status(job.job_id, JobStatus.RUNNING, expected=JobStatus.PENDING)
+    assert job_store.set_status(job.job_id, JobStatus.PAUSED, expected=JobStatus.RUNNING)
+    return job
+
+
+def install_hung_scripted(root: str | None = None) -> asyncio.Event:
+    """Install a scripted engine that hangs on an event; return that hang event."""
+    from crawlutron.service import job_runner
+    from tests._result_builders import GRAPH_ROOT
+
+    hang = asyncio.Event()
+    job_runner.install_execute_crawl(
+        ScriptedExecute(results=[engine_result(root or GRAPH_ROOT, "rendered")], hang=hang)
+    )
+    return hang

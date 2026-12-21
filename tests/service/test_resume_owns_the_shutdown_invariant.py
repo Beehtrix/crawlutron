@@ -5,16 +5,18 @@ from __future__ import annotations
 import asyncio
 
 from crawlutron.config.settings import CrawlerSettings
-from crawlutron.models.json_value import JsonValue
 from crawlutron.service import job_runner
 from crawlutron.service.job_liveness import revert_to_paused
 from crawlutron.storage.job_store import JobStatus
 from crawlutron.storage.safe_db import allow_on_loop
 from tests._job_drivers import _seed_job
-from tests._job_harnesses import arm_claim_then_shutdown, make_job_store
-
-ROOT = "http://example.test/root"
-POLICY: dict[str, JsonValue] = {"limits": {"max_depth": 0, "max_pages": 0, "respect_robots": False}}
+from tests._job_harnesses import SERVICE_POLICY as POLICY
+from tests._job_harnesses import SERVICE_ROOT_URL as ROOT
+from tests._job_harnesses import (
+    arm_claim_then_shutdown,
+    arm_first_claim_then_shutdown,
+    make_job_store,
+)
 
 
 def _pending_row(store):
@@ -124,21 +126,13 @@ class TestResumeOwnsTheShutdownInvariant:
         store = make_job_store(tmp_path)
         job = _pending_row(store)
         shutdown = asyncio.Event()
-        calls = 0
-        real_status = store.aset_status
 
-        async def _losing_status(*args, **kwargs):
-            nonlocal calls
-            calls += 1
-            if calls == 1:
-                claimed = await real_status(*args, **kwargs)
-                shutdown.set()
-                return claimed
+        async def _steal_claim(real_status, *args, **kwargs):
             with allow_on_loop():
                 assert store.claim_running(job.job_id, "thief", now=2**62)
             return await real_status(*args, **kwargs)
 
-        monkeypatch.setattr(store, "aset_status", _losing_status)
+        arm_first_claim_then_shutdown(monkeypatch, store, shutdown, on_later=_steal_claim)
         try:
             with caplog.at_level("WARNING", logger="crawlutron.service.job_liveness"):
                 task = job_runner.start_job(job.job_id, store, CrawlerSettings.from_mapping({}), shutdown)

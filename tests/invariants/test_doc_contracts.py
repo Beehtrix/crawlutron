@@ -18,6 +18,7 @@ from tests._workflow_documents import (
 from tests.chokepoint_paths import REPO_ROOT
 from tests.chokepoint_walks import discovered_files
 from tests.invariants._doc_json_examples import _doc_example_offenders
+from tests.invariants._doc_source_scans import read_tracked_text
 from tests.invariants._doc_symbols import _app_symbol_definitions
 from tests.invariants._env_knobs import _KNOB_PATTERN, _consumed_knobs
 from tests.rules import Direct, Rule
@@ -30,6 +31,26 @@ _BACKTICKED_PATH = re.compile(
 
 
 _BACKTICKED_REPO_DOCUMENT = re.compile(r"^[\w][\w-]*\.md$")
+
+
+def _backtick_spans(text: str) -> list[str]:
+    """Every non-empty backticked span on one line, in order."""
+    spans: list[str] = []
+    for line in text.splitlines():
+        cursor = 0
+        while True:
+            start = line.find("`", cursor)
+            if start < 0:
+                break
+            end = line.find("`", start + 1)
+            if end < 0:
+                break
+            if end > start + 1:
+                spans.append(line[start + 1 : end])
+                cursor = end + 1
+            else:
+                cursor = start + 1
+    return spans
 
 
 def _is_tree_path_claim(candidate: str) -> bool:
@@ -59,10 +80,8 @@ def _broken_doc_reference_offenders(
         # An empty oracle would report every claim broken; say the oracle failed instead.
         return [f"git tracks nothing under {root}, so no path claim can be checked"]
     offenders: list[str] = []
-    contents = discovered_files(root, "*.md", include_content=True)
     for name in _live_documents() if documents is None else documents:
-        document = root / name
-        for span in re.findall(r"`([^`\n]+)`", contents[document]):
+        for span in _backtick_spans(read_tracked_text(root, name)):
             candidate = span.strip()
             if not candidate:
                 # Double backticks (``word``) leave whitespace captures.

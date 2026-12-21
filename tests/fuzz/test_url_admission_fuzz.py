@@ -8,15 +8,11 @@ from __future__ import annotations
 
 import random
 
-import pytest
-
 from safe_url import normalized_url
 from safe_url.host_policy import HostPolicy
 from safe_url.normalized_url import NormalizedUrl, refusal_literals
 from tests._fuzz_corpus import TEXT_ALPHABET, corpus, mutations, text_samples, walk
 from tests.fuzz._edge_table import edges
-
-pytestmark = pytest.mark.fuzz
 
 SEED = 20260501
 UNRESTRICTED = HostPolicy.unrestricted()

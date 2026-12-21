@@ -13,6 +13,7 @@ from tests._ci_contract import service_dockerfile
 from tests._image_contract import (
     DOCKERFILE_PATH,
     SERVICE_ROOT,
+    RunOptions,
     dockerfile_stages,
     dockerignore,
     image_build_steps,
@@ -347,24 +348,27 @@ def test_only_main_pushes_export_the_image_cache(event: str, ref: str, expected:
     outputs = run_workflow_step(
         "packaging.yml",
         "Select the cache export",
-        values={"github.event_name": event, "github.ref": ref},
-        cwd=tmp_path,
+        options=RunOptions(values={"github.event_name": event, "github.ref": ref}, cwd=tmp_path),
     )
     assert outputs == {"to": expected}
+
+
+def _image_publish_steps() -> list[dict[str, object]]:
+    release_jobs = workflow_document("release.yml").get("jobs")
+    assert isinstance(release_jobs, dict)
+    return [
+        step
+        for job in release_jobs.values()
+        if isinstance(job, dict) and job.get("name") == "Publish the container image"
+        for step in job.get("steps", [])
+        if isinstance(step, dict) and "scripts.release.image" in str(step.get("run", ""))
+    ]
 
 
 def test_the_release_workflow_builds_through_the_script() -> None:
     """The release workflow builds via scripts.release.image, which resolves the
     app-owned Dockerfile itself; a secret passed into the build would break here."""
-    jobs = workflow_document("release.yml").get("jobs")
-    assert isinstance(jobs, dict)
-    image_steps = [
-        step
-        for job in jobs.values()
-        if isinstance(job, dict) and job.get("name") == "Publish the container image"
-        for step in job.get("steps", [])
-        if isinstance(step, dict) and "scripts.release.image" in str(step.get("run", ""))
-    ]
+    image_steps = _image_publish_steps()
     assert image_steps, "release.yml must call scripts.release.image"
     for step in image_steps:
         assert "secrets." not in " ".join(_strings(step.get("with", {}))), (
@@ -374,15 +378,7 @@ def test_the_release_workflow_builds_through_the_script() -> None:
 
 def test_the_release_image_step_carries_the_docker_hub_credentials() -> None:
     """The release image step carries the Docker Hub credentials and never runs on a pull request."""
-    jobs = workflow_document("release.yml").get("jobs")
-    assert isinstance(jobs, dict)
-    image_steps = [
-        step
-        for job in jobs.values()
-        if isinstance(job, dict) and job.get("name") == "Publish the container image"
-        for step in job.get("steps", [])
-        if isinstance(step, dict) and "scripts.release.image" in str(step.get("run", ""))
-    ]
+    image_steps = _image_publish_steps()
     assert image_steps, "release.yml must call scripts.release.image"
     for step in image_steps:
         env = step.get("env")

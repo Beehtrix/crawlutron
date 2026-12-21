@@ -8,10 +8,8 @@ from enum import Enum, StrEnum, auto
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
-from pydantic import BaseModel
-
 from tests._admission_policy import STRICT, AdmissionPolicy, Reason, TargetLike
-from tests.workflows._admission import admit_or_none as _admit_or_none
+from tests.workflows._admission import AdmittedModel, admit_or_none
 from tests.workflows._names import JobId, StepName, WorkflowStem
 
 
@@ -46,7 +44,7 @@ _REFUSALS = frozenset(
 
 @dataclass(frozen=True)
 class Finding:
-    rule: str
+    rule: RuleId
     workflow: str
     job: str
     line: int
@@ -59,7 +57,7 @@ if TYPE_CHECKING:
 
 def workflow_finding(rule: RuleId, workflow: Workflow, message: str, *, line: int = 1) -> Finding:
     """A workflow-level finding whose message carries the workflow path."""
-    return Finding(rule.value, workflow.stem, "", line, f"{workflow.path}: {message}")
+    return Finding(rule, workflow.stem, "", line, f"{workflow.path}: {message}")
 
 
 class Scope(Enum):
@@ -123,23 +121,17 @@ class RuleId(StrEnum):
     CI_COVERAGE_FETCH_DEPTH = "ci-coverage-checkout-history"
     PUBLISH_NO_CACHE_RESTORE = "publish-no-cache-restore"
     PUBLISH_TRUSTED_ONLY = "publish-trusted-only"
+    CACHE_KEY_ADMISSION = "cache-key-admission"
+    CACHE_KEY_RENDER = "cache-key-render"
 
 
-class Waiver(BaseModel):
+class Waiver(AdmittedModel):
     model_config = STRICT
     rule: RuleId
     workflow: WorkflowStem
     job: JobId
     step: StepName | None
     reason: Reason
-
-    @classmethod
-    def create(cls, raw: object, *, context: Mapping[str, object] | None = None) -> Waiver:
-        return cls.model_validate(raw)
-
-    @classmethod
-    def admit_or_none(cls, raw: object, *, context: Mapping[str, object] | None = None) -> Waiver | None:
-        return _admit_or_none(lambda value: cls.create(value), raw)
 
 
 WAIVERS: tuple[Waiver, ...] = (
@@ -206,6 +198,8 @@ CEILINGS: Mapping[RuleId, int] = MappingProxyType(
         RuleId.CI_COVERAGE_FETCH_DEPTH: 0,
         RuleId.PUBLISH_NO_CACHE_RESTORE: 0,
         RuleId.PUBLISH_TRUSTED_ONLY: 0,
+        RuleId.CACHE_KEY_ADMISSION: 0,
+        RuleId.CACHE_KEY_RENDER: 0,
     }
 )
 
@@ -265,7 +259,7 @@ class Policy(AdmissionPolicy[Waiver]):
 
     @classmethod
     def admit_or_none(cls, raw: object, *, context: Mapping[str, object] | None = None) -> Policy | None:
-        return _admit_or_none(lambda value: cls.create(value, context=context), raw)
+        return admit_or_none(lambda value: cls.create(value, context=context), raw)
 
     def is_waived(self, workflow: str, job: str, step: str | None, rule: RuleId) -> bool:
         """Whether an admitted waiver names this workflow job step for ``rule``."""

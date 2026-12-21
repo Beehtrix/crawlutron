@@ -76,6 +76,45 @@ from tests._transport_doubles import (
 )
 
 
+def strategy_context(
+    *,
+    original_url: str,
+    normalized_url,
+    policy,
+    host_policy,
+    http_fetcher,
+    cache=None,
+    content_cache=None,
+    caller_validators=None,
+    robots_sitemaps=None,
+    global_concurrency=None,
+    started: float = 0.0,
+    ckey: str | None = None,
+    max_content_length: int = 0,
+    settings=None,
+):
+    """One honestly typed HTTP strategy context with every optional field defaulted."""
+    from crawlutron.transport.http_response import HttpStrategyContext
+
+    return HttpStrategyContext(
+        original_url=original_url,
+        normalized_url=normalized_url,
+        strategy="HTTP_DECLARED_CRAWLER",
+        policy=policy,
+        host_policy=host_policy,
+        http_fetcher=http_fetcher,
+        cache=cache,
+        content_cache=content_cache,
+        caller_validators=caller_validators,
+        robots_sitemaps=robots_sitemaps,
+        global_concurrency=global_concurrency,
+        started=started,
+        ckey=ckey,
+        max_content_length=max_content_length,
+        settings=settings,
+    )
+
+
 def reserved_loopback_socket() -> socket.socket:
     """A live TCP socket bound to port 0; the caller owns it until handoff."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)

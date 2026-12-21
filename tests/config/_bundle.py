@@ -40,10 +40,6 @@ class Rule:
     check: Callable[[Bundle], Iterator[Finding]]
 
 
-def _finding(rule: RuleId, target: str, line: int, message: str) -> Finding:
-    return Finding(rule, target, line, message)
-
-
 def _workflow(bundle: Bundle, stem: str) -> Workflow:
     return next(item for item in bundle.workflows if item.stem == stem)
 

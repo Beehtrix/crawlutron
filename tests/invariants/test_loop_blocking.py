@@ -15,7 +15,9 @@ from dataclasses import dataclass
 
 from tests.chokepoint_paths import APP_ROOT, TESTS_DIR, TRANSPORT_DIR, relative_posix
 from tests.chokepoint_walks import (
+    annotated_args,
     app_trees,
+    assignment_calls,
     async_function_defs,
     functions,
     local_nodes,
@@ -25,6 +27,7 @@ from tests.chokepoint_walks import (
     read_file_text,
     resolved_call_name,
     resolved_expr_name,
+    target_names,
 )
 from tests.rules import Bites, Registry, Rule, Silent, Trips
 
@@ -111,14 +114,12 @@ def _catalogue_resolves() -> None:
 def _atwin_twins(tree: ast.Module) -> frozenset[str]:
     """Every async twin the tree declares as ``a_name = atwin(sync_name)``."""
     twins: set[str] = set()
-    for node in nodes_of(tree):
-        if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Call):
-            continue
-        callee = node.value.func
+    for node, call in assignment_calls(tree):
+        callee = call.func
         spelled = callee.id if isinstance(callee, ast.Name) else getattr(callee, "attr", "")
         if spelled != "atwin":
             continue
-        twins.update(target.id for target in node.targets if isinstance(target, ast.Name))
+        twins.update(target_names(node.targets))
     return frozenset(twins)
 
 
@@ -147,17 +148,16 @@ _SQLITE_CONVENTIONAL = {
 def _sqlite_receivers(function: ast.AST, tree: ast.Module) -> dict[str, str]:
     """Local name -> sqlite type, from annotations, ``connect`` assignments and convention."""
     receivers: dict[str, str] = {}
-    for node in nodes_of(function):
-        if isinstance(node, ast.arg) and node.annotation is not None:
-            spelled = resolved_expr_name(tree, node.annotation)
-            if spelled in {"sqlite3.Connection", "sqlite3.Cursor"}:
-                receivers[node.arg] = spelled
-        elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
-            if resolved_call_name(tree, node.value) != "sqlite3.connect":
-                continue
-            for target in node.targets:
-                if isinstance(target, ast.Name):
-                    receivers[target.id] = "sqlite3.Connection"
+    for arg, annotation in annotated_args(function):
+        spelled = resolved_expr_name(tree, annotation)
+        if spelled in {"sqlite3.Connection", "sqlite3.Cursor"}:
+            receivers[arg.arg] = spelled
+    for node, call in assignment_calls(function):
+        if resolved_call_name(tree, call) != "sqlite3.connect":
+            continue
+        for target in node.targets:
+            if isinstance(target, ast.Name):
+                receivers[target.id] = "sqlite3.Connection"
     for name, owner in _SQLITE_CONVENTIONAL.items():
         receivers.setdefault(name, owner)
     return receivers

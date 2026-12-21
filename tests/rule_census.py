@@ -9,7 +9,7 @@ import ast
 import pathlib
 
 from tests.chokepoint_paths import REPO_ROOT, relative_posix
-from tests.chokepoint_walks import trees_under
+from tests.chokepoint_walks import call_nodes, import_statements, trees_under
 
 _INVARIANTS_DIR = REPO_ROOT / "tests" / "invariants"
 
@@ -64,6 +64,7 @@ PLAIN_ASSERTION_SET = frozenset(
         "tests/invariants/test_harness_middleware_parity.py",
         "tests/invariants/test_host_policy_entry_points.py",
         "tests/invariants/test_install_doc_contract.py",
+        "tests/invariants/test_invariants_marker_scope.py",
         "tests/invariants/test_job_runner_reset_isolation.py",
         "tests/invariants/test_json_fallback_chokepoint.py",
         "tests/invariants/test_json_loads_chokepoint.py",
@@ -129,9 +130,9 @@ PLAIN_ASSERTION_SET = frozenset(
     }
 )
 
-#: Class-B census: down only, except a new module's named row (latest: the #2293
-#: generator-shape classifier rows). tests/test_rules.py pins the ceiling.
-PLAIN_ASSERTION_CEILING = 109
+#: Class-B census: down only, except a new module's named row (latest: the
+#: invariants marker scope rows). tests/test_rules.py pins the ceiling.
+PLAIN_ASSERTION_CEILING = 110
 
 #: Class C: file-reading detector invariants (Rule without Registry), admitted by #1474.
 #: Named, down only: a new one needs its relative path here and the ceiling lowered.
@@ -145,7 +146,7 @@ def _bindings(tree: ast.Module) -> tuple[dict[str, set[str]], set[str]]:
     """Names bound to ``Rule``/``Registry`` by import, and any ``tests.rules`` alias."""
     classes: dict[str, set[str]] = {"Rule": set(), "Registry": set()}
     modules: set[str] = set()
-    for node in ast.walk(tree):
+    for node in import_statements(tree):
         if isinstance(node, ast.ImportFrom) and node.module == "tests.rules":
             for alias in node.names:
                 if alias.name in classes:
@@ -160,9 +161,7 @@ def _bindings(tree: ast.Module) -> tuple[dict[str, set[str]], set[str]]:
 def constructs(name: str, tree: ast.Module) -> bool:
     """True only when a CALL to a freshly imported ``name`` executes; imports don't."""
     classes, modules = _bindings(tree)
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
+    for node in call_nodes(tree):
         func = node.func
         if isinstance(func, ast.Name) and func.id in classes[name]:
             return True

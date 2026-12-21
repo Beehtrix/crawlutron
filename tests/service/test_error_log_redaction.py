@@ -12,11 +12,12 @@ from unittest.mock import patch
 
 from crawlutron.config.settings import CrawlerSettings
 from crawlutron.models.crawl_request import CrawlRequest
-from crawlutron.models.json_value import JsonValue
 from crawlutron.service import async_crawl_runner, job_runner
 from crawlutron.service.policy_suggestions import policy_suggestions
 from crawlutron.storage.result_store import CrawlResultStore
 from tests._job_drivers import _seed_job
+from tests._job_harnesses import SERVICE_POLICY as POLICY
+from tests._job_harnesses import SERVICE_ROOT_URL as ROOT
 from tests._log_sink import ESCAPED_FIELD, HOSTILE_FIELD
 from tests._result_store_fixture import loop_permitted_store
 
@@ -27,8 +28,6 @@ USERINFO = "user:pass"
 RAW = f"https://{USERINFO}@evil.example/x?token={LEAK}"
 PATH_SECRET = "s3cret-path"
 PATH_RAW = f"https://evil.example/{PATH_SECRET}/report"
-ROOT = "http://example.test/root"
-POLICY: dict[str, JsonValue] = {"limits": {"max_depth": 0, "max_pages": 0, "respect_robots": False}}
 
 
 def _leaked(record: logging.LogRecord, *secrets: str) -> bool:

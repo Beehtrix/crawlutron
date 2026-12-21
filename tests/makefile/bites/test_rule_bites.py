@@ -12,6 +12,8 @@ from tests.makefile._rules import (
     ci_required_aggregate,
     hook_ids_resolve,
     jscpd_single_hook,
+    makefile_hook_ids,
+    needs_referenced,
     no_gate_restated,
 )
 from tests.workflows._model import Job, Step, Workflow, parse_workflow
@@ -25,6 +27,11 @@ def _mutate_target(makefile: Makefile, name: str, recipe: tuple[RecipeLine, ...]
     return makefile.model_copy(update={"targets": targets})
 
 
+def _replace_step(job: Job, step_name: str, new_step: Step) -> Job:
+    steps = tuple(new_step if s.name == step_name else s for s in job.steps)
+    return job.model_copy(update={"steps": steps})
+
+
 def _mutate_step_waived(job: Job, step_name: str, **changes) -> Job:
     """Rebuild one step with the given changes, admitting truthy continue-on-error via waiver."""
     step = next(s for s in job.steps if s.name == step_name)
@@ -34,17 +41,13 @@ def _mutate_step_waived(job: Job, step_name: str, **changes) -> Job:
         raw["continue-on-error"] = coerced.pop("continue_on_error")
     raw.update(coerced)
     context = {"waived_lines": {step.line}} if raw.get("continue-on-error") is True else None
-    new_step = Step.create(raw, context=context)
-    steps = tuple(new_step if s.name == step_name else s for s in job.steps)
-    return job.model_copy(update={"steps": steps})
+    return _replace_step(job, step_name, Step.create(raw, context=context))
 
 
 def _set_step_field(job: Job, step_name: str, field: str, value: object) -> Job:
     """Set one field on a step via a dict update (no ``shell=`` keyword, which ruff S604 flags)."""
     step = next(s for s in job.steps if s.name == step_name)
-    new_step = step.model_copy(update={field: value})
-    steps = tuple(new_step if s.name == step_name else s for s in job.steps)
-    return job.model_copy(update={"steps": steps})
+    return _replace_step(job, step_name, step.model_copy(update={field: value}))
 
 
 def _broken_workflow(broken_job: Job) -> Workflow:
@@ -52,6 +55,11 @@ def _broken_workflow(broken_job: Job) -> Workflow:
     jobs = dict(base.jobs)
     jobs["required"] = broken_job
     return base.model_copy(update={"jobs": jobs})
+
+
+def _required_findings(job: Job):
+    broken = _broken_workflow(job)
+    return list(ci_required_aggregate(broken, broken.jobs["required"]))
 
 
 MAKEFILE = parse_makefile(MAKEFILE_PATH)
@@ -92,7 +100,7 @@ def test_a_makefile_rule_names_the_injected_violation(
     target = next(t for t in broken_target.targets if t.name == LINT.name)
     findings = list(rule_fn(MAKEFILE, target))
     assert findings, f"rule {rule_id} did not flag the injected violation"
-    assert findings[0].rule == rule_id
+    assert findings[0].rule is rule_id
     assert findings[0].target == LINT.name
     assert MAKEFILE_PATH.name in findings[0].message
 
@@ -125,14 +133,13 @@ def test_ci_required_aggregate_names_the_injected_violation(mutation, expected_h
     broken = _broken_workflow(mutation(_required_job()))
     findings = list(ci_required_aggregate(broken, broken.jobs["required"]))
     assert findings, f"ci-required-aggregate did not flag the {expected_hint} evasion"
-    assert findings[0].rule == RuleId.CI_REQUIRED_AGGREGATE
+    assert findings[0].rule is RuleId.CI_REQUIRED_AGGREGATE
 
 
 def test_ci_required_aggregate_refuses_a_deleted_if() -> None:
-    broken = _broken_workflow(_required_job().model_copy(update={"if_": None}))
-    findings = list(ci_required_aggregate(broken, broken.jobs["required"]))
+    findings = _required_findings(_required_job().model_copy(update={"if_": None}))
     assert findings, "ci-required-aggregate did not flag the deleted if:"
-    assert findings[0].rule == RuleId.CI_REQUIRED_AGGREGATE
+    assert findings[0].rule is RuleId.CI_REQUIRED_AGGREGATE
     assert findings[0].target == "required"
     assert f"{WORKFLOW_PATH.name}:" in findings[0].message
 
@@ -162,6 +169,7 @@ def test_every_target_rule_has_a_bite() -> None:
         RuleId.MAKEFILE_HOOK_IDS_RESOLVE,
         RuleId.MAKEFILE_NO_GATE_RESTATED,
     }
+    assert all(type(rule.name) is RuleId for rule in TARGET_RULES)
 
 
 def test_jscpd_single_hook_passes_on_the_live_config() -> None:
@@ -174,9 +182,65 @@ def test_jscpd_single_hook_rejects_a_second_quoted_jscpd_hook() -> None:
 
     findings = list(jscpd_single_hook(QUOTED_SECOND_JSCPD_HOOK))
     assert findings
-    assert findings[0].rule == RuleId.JSCPD_SINGLE_HOOK
+    assert findings[0].rule is RuleId.JSCPD_SINGLE_HOOK
     assert "jscpd" in findings[0].message
 
 
-def test_every_ci_rule_has_a_bite() -> None:
-    assert ci_required_aggregate.__name__.replace("_", "-") == "ci-required-aggregate"
+def test_ci_required_aggregate_reports_the_typed_rule_id() -> None:
+    """Mutant: passing the plain str RuleId.value erases the enum identity."""
+    findings = _required_findings(_required_job().model_copy(update={"if_": None}))
+    assert findings
+    assert all(type(finding.rule) is RuleId for finding in findings)
+    assert all(finding.rule is RuleId.CI_REQUIRED_AGGREGATE for finding in findings)
+
+
+@pytest.mark.parametrize(
+    ("command", "hook_ids"),
+    [
+        ("$(PRE_COMMIT) run ruff --all-files", ("ruff",)),
+        (".venv/bin/pre-commit run mypy --all-files", ("mypy",)),
+        ('cd "$(SUITE_DIR)" && $(PRE_COMMIT) run jscpd --all-files', ("jscpd",)),
+    ],
+)
+def test_makefile_hook_ids_are_a_token_walk(command: str, hook_ids: tuple[str, ...]) -> None:
+    """Mutants: dropping path-leaf matching or the indirection misses a spelling."""
+    assert makefile_hook_ids(command) == hook_ids
+
+
+@pytest.mark.parametrize(
+    ("command", "expected"),
+    [
+        ("x ${{ needs.battery.result }} ${{ needs.real-pbkdf2.result }}", {"battery", "real-pbkdf2"}),
+        ("${{ needs.job_1.result }}", {"job_1"}),
+        ("${{ needs.bad name.result }} ${{ needs.result }} ${{ needs.missing }}", set()),
+    ],
+)
+def test_needs_referenced_walks_exact_result_tokens(command: str, expected: set[str]) -> None:
+    """Mutant: removing hyphen from the job-name alphabet drops real-pbkdf2."""
+    assert needs_referenced(command) == expected
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "$(PYTHON) -m ruff check app tests scripts",
+        ".venv/bin/python -m mypy --strict tests",
+        ".venv/bin/python scripts/jscpd_gate all",
+        "basedpyright --pythonpath .venv/bin/python",
+        "pytest tests/invariants/test_x.py",
+    ],
+)
+def test_no_gate_restated_flags_every_gate_tool_token_walk(command: str) -> None:
+    """Mutants: dropping any token branch misses that gate tool."""
+    broken = _mutate_target(MAKEFILE, "lint", (RecipeLine(command=command, line=LINT.line),))
+    target = next(t for t in broken.targets if t.name == LINT.name)
+    findings = list(no_gate_restated(broken, target))
+    assert len(findings) == 1
+    assert findings[0].rule is RuleId.MAKEFILE_NO_GATE_RESTATED
+    assert str(LINT.line) in findings[0].message
+
+
+def test_a_hook_invocation_is_not_a_restated_gate_tool() -> None:
+    """Quiet: a hook invocation names ruff after run, never after -m."""
+    target = next(t for t in MAKEFILE.targets if t.name == LINT.name)
+    assert not list(no_gate_restated(MAKEFILE, target))

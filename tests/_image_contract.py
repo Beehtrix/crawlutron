@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from dataclasses import dataclass
 from pathlib import Path
 
 import yaml
@@ -53,8 +54,7 @@ def workflow_document(name: str) -> dict[str, object]:
     return document
 
 
-def image_build_steps(name: str) -> list[dict[str, object]]:
-    """Every image-build step of one workflow."""
+def _workflow_steps(name: str) -> list[dict[str, object]]:
     jobs = workflow_document(name).get("jobs")
     assert isinstance(jobs, dict)
     return [
@@ -62,8 +62,13 @@ def image_build_steps(name: str) -> list[dict[str, object]]:
         for job in jobs.values()
         if isinstance(job, dict) and isinstance(job.get("steps"), list)
         for step in job["steps"]
-        if isinstance(step, dict) and "docker/build-push-action" in str(step.get("uses", ""))
+        if isinstance(step, dict)
     ]
+
+
+def image_build_steps(name: str) -> list[dict[str, object]]:
+    """Every image-build step of one workflow."""
+    return [step for step in _workflow_steps(name) if "docker/build-push-action" in str(step.get("uses", ""))]
 
 
 def render(script: str, values: dict[str, str]) -> str:
@@ -74,24 +79,31 @@ def render(script: str, values: dict[str, str]) -> str:
     return script
 
 
+@dataclass(frozen=True)
+class RunOptions:
+    """Where and under which expressions one workflow step runs."""
+
+    values: dict[str, str]
+    cwd: Path
+    env: dict[str, str] | None = None
+
+
 def run_script(
     script: str,
     *,
-    values: dict[str, str],
+    options: RunOptions,
     step_env: dict[str, str],
-    cwd: Path,
-    env: dict[str, str] | None = None,
 ) -> dict[str, str]:
     """Execute one step's shell as GitHub would and return its declared outputs.
 
     GITHUB_OUTPUT points at /dev/stdout, so the step's own output stream is
     parsed exactly as GitHub parses the file, with no raw file read.
     """
-    rendered_env = {key: render(value, values) for key, value in step_env.items()}
+    rendered_env = {key: render(value, options.values) for key, value in step_env.items()}
     completed = run_cmd(
-        [require_executable(BASH), "-e", "-c", render(script, values)],
-        cwd=cwd,
-        env={**os.environ, **(env or {}), **rendered_env, "GITHUB_OUTPUT": "/dev/stdout"},
+        [require_executable(BASH), "-e", "-c", render(script, options.values)],
+        cwd=options.cwd,
+        env={**os.environ, **(options.env or {}), **rendered_env, "GITHUB_OUTPUT": "/dev/stdout"},
     )
     assert completed.returncode == 0, completed.stderr
     result: dict[str, str] = {}
@@ -106,20 +118,10 @@ def run_workflow_step(
     workflow_name: str,
     step_name: str,
     *,
-    values: dict[str, str],
-    cwd: Path,
-    env: dict[str, str] | None = None,
+    options: RunOptions,
 ) -> dict[str, str]:
     """Find one workflow step by name and run its shell like GitHub."""
-    jobs = workflow_document(workflow_name).get("jobs")
-    assert isinstance(jobs, dict)
-    steps = [
-        step
-        for job in jobs.values()
-        if isinstance(job, dict) and isinstance(job.get("steps"), list)
-        for step in job["steps"]
-        if isinstance(step, dict)
-    ]
-    step = next(step for step in steps if step.get("name") == step_name)
-    step_env = {str(key): str(value) for key, value in (step.get("env") or {}).items()}
-    return run_script(str(step["run"]), values=values, step_env=step_env, cwd=cwd, env=env)
+    step = next(step for step in _workflow_steps(workflow_name) if step.get("name") == step_name)
+    raw_env = step.get("env")
+    step_env = {str(key): str(value) for key, value in raw_env.items()} if isinstance(raw_env, dict) else {}
+    return run_script(str(step["run"]), options=options, step_env=step_env)

@@ -21,6 +21,7 @@ from tests._walk_primitives import (
 from tests._walk_resolution import resolved_call_name, resolved_expr_name
 from tests.chokepoint_paths import REPO_ROOT, relative_posix
 from tests.chokepoint_walks import app_python_files, app_trees, call_nodes
+from tests.invariants._shared import assert_ratchet_within
 from tests.rules import Bites, Registry, Rule
 
 _SANCTIONED_APP = frozenset(
@@ -203,10 +204,7 @@ def _row_offenders(row: str) -> list[str]:
 @pytest.mark.parametrize("row", sorted(_RATCHET))
 def test_direct_dials_never_exceed_the_ratchet(row: str) -> None:
     """A new direct dial must be paid for by deleting an admitted one."""
-    found = _counts()[row]
-    assert found <= _RATCHET[row], f"{row}: {found} direct dials exceed {_RATCHET[row]}:\n" + "\n  ".join(
-        _row_offenders(row)
-    )
+    assert_ratchet_within(row, _counts(), _RATCHET, _row_offenders, subject="direct dials")
 
 
 @pytest.mark.parametrize("row", sorted(_RATCHET))
@@ -243,15 +241,18 @@ def test_sidecar_admission_is_path_exact() -> None:
     ]
 
 
-def test_exemption_is_by_relative_path_not_basename() -> None:
-    """A decoy named egress_proxy.py still fires; only the exact home is quiet."""
-    source = "client = httpx.AsyncClient()\n"
+def _assert_decoy_fires_home_quiet(source: str) -> None:
     decoy = REPO_ROOT / "tests" / "decoys" / "egress_proxy.py"
     assert _direct_dial_offenders(parsed_source(source, filename=str(decoy)), decoy) == [
         "tests/decoys/egress_proxy.py:1 " + _MARKER
     ]
     home = REPO_ROOT / "packages" / "core" / "src" / "crawlutron" / "transport" / "egress_proxy.py"
     assert _direct_dial_offenders(parsed_source(source, filename=str(home)), home) == []
+
+
+def test_exemption_is_by_relative_path_not_basename() -> None:
+    """A decoy named egress_proxy.py still fires; only the exact home is quiet."""
+    _assert_decoy_fires_home_quiet("client = httpx.AsyncClient()\n")
 
 
 def test_raw_socket_ops_fire_outside_proxy_home() -> None:
@@ -384,12 +385,7 @@ def test_requests_and_aiohttp_calls_fire() -> None:
 
 def test_decoy_named_egress_proxy_still_fires_for_socket_ops() -> None:
     """A decoy named egress_proxy.py still fires; only the exact home is quiet."""
-    decoy = REPO_ROOT / "tests" / "decoys" / "egress_proxy.py"
-    assert _direct_dial_offenders(parsed_source("socket.socket()\n", filename=str(decoy)), decoy) == [
-        "tests/decoys/egress_proxy.py:1 " + _MARKER
-    ]
-    home = REPO_ROOT / "packages" / "core" / "src" / "crawlutron" / "transport" / "egress_proxy.py"
-    assert _direct_dial_offenders(parsed_source("socket.socket()\n", filename=str(home)), home) == []
+    _assert_decoy_fires_home_quiet("socket.socket()\n")
 
 
 #: The documented manual probe dials an arbitrary site with no configured proxy.
@@ -416,10 +412,10 @@ def _states_allow_direct_egress(call: ast.Call) -> bool:
 
 
 def test_direct_dial_scan_streams_without_retaining_ast_caches() -> None:
-    """Path-only 633-file scan returns all-zero counts with empty caches; kills M10 and M14."""
+    """Path-only 632-file scan returns all-zero counts with empty caches; kills M10 and M14."""
     from tests.invariants._cache_walk_probe import assert_scan_leaves_no_walk_caches
 
-    assert len(_DIRECT_DIAL_SURFACE_PATHS) == 633 and len(set(_DIRECT_DIAL_SURFACE_PATHS)) == 633
+    assert len(_DIRECT_DIAL_SURFACE_PATHS) == 632 and len(set(_DIRECT_DIAL_SURFACE_PATHS)) == 632
     counts = assert_scan_leaves_no_walk_caches(_counts)
     assert sum(counts.values()) == 0, f"direct dials appeared in the streamed scan: {counts}"
 

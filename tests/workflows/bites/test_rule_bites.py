@@ -10,7 +10,6 @@ import types
 import pytest
 
 from tests.workflows._model import (
-    JOBS,
     Job,
     Step,
     Workflow,
@@ -41,12 +40,7 @@ from tests.workflows._rules import (
     weekly_artifacts,
     weekly_lowest_direct,
 )
-
-_SAMPLE: Job = next(job for job in JOBS if job.steps)
-
-
-def _mutate(**changes) -> Job:
-    return _SAMPLE.model_copy(update=changes)
+from tests.workflows.bites._workflow_fixture import mutate_sample, step_with
 
 
 def _job_from(stem: str, key: str) -> Job:
@@ -69,40 +63,34 @@ def _weekly_lowest() -> Job:
     return _job_from("weekly", "lowest-direct-resolution")
 
 
-def _step(**changes) -> Step:
-    raw = {**_SAMPLE.steps[0].model_dump(by_alias=True), **changes}
-    if "run" in changes:
-        raw.pop("uses", None)
-    if "uses" in changes:
-        raw.pop("run", None)
-    return Step.create(raw)
-
-
 @pytest.mark.parametrize(
     ("rule", "broken"),
     [
-        (needs_resolve, _mutate(needs=("ghost-job",))),
-        (no_event_splicing_in_run, _mutate(steps=(_step(run="echo ${{ github.event.x }}"),))),
-        (no_event_splicing_in_run, _mutate(steps=(_step(run="echo ${{github.event.x}}"),))),
-        (no_event_splicing_in_run, _mutate(steps=(_step(run="echo ${{ (github.event.x) }}"),))),
-        (no_event_splicing_in_run, _mutate(steps=(_step(run="echo ${{ tojson(github.event) }}"),))),
-        (no_event_splicing_in_run, _mutate(steps=(_step(run="echo ${{ github['event'].x }}"),))),
-        (no_bare_pytest, _mutate(steps=(_step(name="Bite", run="python -m pytest"),))),
+        (needs_resolve, mutate_sample(needs=("ghost-job",))),
+        (no_event_splicing_in_run, mutate_sample(steps=(step_with(run="echo ${{ github.event.x }}"),))),
+        (no_event_splicing_in_run, mutate_sample(steps=(step_with(run="echo ${{github.event.x}}"),))),
+        (no_event_splicing_in_run, mutate_sample(steps=(step_with(run="echo ${{ (github.event.x) }}"),))),
+        (no_event_splicing_in_run, mutate_sample(steps=(step_with(run="echo ${{ tojson(github.event) }}"),))),
+        (no_event_splicing_in_run, mutate_sample(steps=(step_with(run="echo ${{ github['event'].x }}"),))),
+        (no_bare_pytest, mutate_sample(steps=(step_with(name="Bite", run="python -m pytest"),))),
         (
             no_bare_pytest,
-            _mutate(steps=(_step(name="Bite", run="pytest", env={"UNRELATED": "-m not slow"}),)),
+            mutate_sample(steps=(step_with(name="Bite", run="pytest", env={"UNRELATED": "-m not slow"}),)),
         ),
-        (no_bare_pytest, _mutate(steps=(_step(name="Bite", run='git commit -m "msg" && pytest'),))),
-        (no_pip_install, _mutate(steps=(_step(name="Bite", run="pip install x"),))),
-        (no_pip_install, _mutate(steps=(_step(name="Bite", run="pip3 install x"),))),
-        (no_pip_install, _mutate(steps=(_step(name="Bite", run="pip --no-cache-dir install x"),))),
-        (no_pip_install, _mutate(steps=(_step(name="Bite", run="pip \\\n  --no-cache-dir install x"),))),
-        (no_heredoc, _mutate(steps=(_step(run="cat <<EOF"),))),
-        (no_heredoc, _mutate(steps=(_step(run="cat <<'PY' > x.py"),))),
-        (no_heredoc, _mutate(steps=(_step(run="python <<PYCODE"),))),
+        (no_bare_pytest, mutate_sample(steps=(step_with(name="Bite", run='git commit -m "msg" && pytest'),))),
+        (no_pip_install, mutate_sample(steps=(step_with(name="Bite", run="pip install x"),))),
+        (no_pip_install, mutate_sample(steps=(step_with(name="Bite", run="pip3 install x"),))),
+        (no_pip_install, mutate_sample(steps=(step_with(name="Bite", run="pip --no-cache-dir install x"),))),
+        (
+            no_pip_install,
+            mutate_sample(steps=(step_with(name="Bite", run="pip \\\n  --no-cache-dir install x"),)),
+        ),
+        (no_heredoc, mutate_sample(steps=(step_with(run="cat <<EOF"),))),
+        (no_heredoc, mutate_sample(steps=(step_with(run="cat <<'PY' > x.py"),))),
+        (no_heredoc, mutate_sample(steps=(step_with(run="python <<PYCODE"),))),
         (
             unique_step_ids,
-            _mutate(steps=(_step(id="same"), _step(id="same"))),
+            mutate_sample(steps=(step_with(id="same"), step_with(id="same"))),
         ),
         (
             codeql_security_events_write,
@@ -139,7 +127,7 @@ def _step(**changes) -> Step:
             _codeql_analyze().model_copy(
                 update={
                     "steps": tuple(
-                        list(_codeql_analyze().steps)
+                        [*_codeql_analyze().steps]
                         + [
                             Step.create(
                                 {
@@ -226,48 +214,47 @@ def _step(**changes) -> Step:
     ],
 )
 def test_a_rule_names_the_injected_violation(rule, broken) -> None:
-    parent = parent_workflow(broken)
-    findings = list(rule(parent, broken))
-    assert findings
-    assert findings[0].workflow == broken.workflow
-    assert findings[0].job == broken.key
-    assert findings[0].rule == rule.__name__.replace("_", "-")
-    assert parent.path.name in findings[0].message
+    from tests.workflows.bites._assertions import assert_rule_names_the_injected_violation
+
+    assert_rule_names_the_injected_violation(rule, broken)
 
 
 _WORKFLOW_BY_RULE = {
-    "codeql-triggers": "codeql",
-    "nightly-triggers": "nightly",
-    "nightly-name": "nightly",
-    "nightly-concurrency": "nightly",
-    "weekly-triggers": "weekly",
-    "ci-packaging-read-only": "packaging",
-    "ci-security-permissions": "ci",
+    RuleId.CODEQL_TRIGGERS: "codeql",
+    RuleId.NIGHTLY_TRIGGERS: "nightly",
+    RuleId.NIGHTLY_NAME: "nightly",
+    RuleId.NIGHTLY_CONCURRENCY: "nightly",
+    RuleId.WEEKLY_TRIGGERS: "weekly",
+    RuleId.CI_PACKAGING_READ_ONLY: "packaging",
+    RuleId.CI_SECURITY_PERMISSIONS: "ci",
 }
 
-_WORKFLOW_MUTATIONS: dict[str, dict[str, object]] = {
-    "codeql-triggers": {"on_": {}},
-    "nightly-triggers": {"on_": {}},
-    "weekly-triggers": {"on_": {}},
-    "declares-permissions": {"permissions": {}},
-    "has-trigger": {"on_": {}},
-    "nightly-name": {"name": "CI"},
-    "nightly-concurrency": {"concurrency": None},
-    "nightly-concurrency-shares-a-group": {
+_WORKFLOW_MUTATIONS: dict[RuleId, dict[str, object]] = {
+    RuleId.CODEQL_TRIGGERS: {"on_": {}},
+    RuleId.NIGHTLY_TRIGGERS: {"on_": {}},
+    RuleId.WEEKLY_TRIGGERS: {"on_": {}},
+    RuleId.DECLARES_PERMISSIONS: {"permissions": {}},
+    RuleId.HAS_TRIGGER: {"on_": {}},
+    RuleId.NIGHTLY_NAME: {"name": "CI"},
+    RuleId.NIGHTLY_CONCURRENCY: {"concurrency": None},
+    RuleId.CI_PACKAGING_READ_ONLY: {"permissions": {}},
+    RuleId.CI_SECURITY_PERMISSIONS: {"permissions": {}},
+}
+
+_NIGHTLY_CONCURRENCY_MUTANTS = {
+    "shares-a-group": {
         "concurrency": {
             "group": "Nightly-${{ github.ref }}",
             "cancel-in-progress": "${{ github.event_name == 'workflow_dispatch' }}",
         }
     },
-    "nightly-concurrency-cancels-the-schedule": {
+    "cancels-the-schedule": {
         "concurrency": {
             "group": "${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}",
             "cancel-in-progress": True,
         }
     },
-    "nightly-concurrency-string-group": {"concurrency": "Nightly"},
-    "ci-packaging-read-only": {"permissions": {}},
-    "ci-security-permissions": {"permissions": {}},
+    "string-group": {"concurrency": "Nightly"},
 }
 
 
@@ -286,35 +273,47 @@ _WORKFLOW_MUTATIONS: dict[str, dict[str, object]] = {
 )
 def test_a_workflow_rule_names_the_injected_violation(rule, broken: Workflow) -> None:
     findings = list(rule.check(broken))
-    assert findings and findings[0].rule == rule.name
+    assert findings and findings[0].rule is rule.name
 
 
-_NIGHTLY_CONCURRENCY_MUTANTS = {
-    name: mutation
-    for name, mutation in _WORKFLOW_MUTATIONS.items()
-    if name.startswith("nightly-concurrency-")
-}
+def test_every_job_rule_is_a_rule_id_enum_member() -> None:
+    """Mutant: passing RuleId.value or a literal string erases enum identity."""
+    names = [rule.name for rule in (*JOB_RULES, *WORKFLOW_RULES)]
+    assert all(type(name) is RuleId for name in names)
+    assert len(names) == len(set(names))
+    assert set(names) == set(RuleId) - {
+        RuleId.CACHE_KEY_ADMISSION,
+        RuleId.CACHE_KEY_RENDER,
+        RuleId.CONTINUE_ON_ERROR,
+    }
+
+
+def test_every_workflow_rule_is_a_rule_id_enum_member() -> None:
+    """Mutant: passing RuleId.value or a literal string erases enum identity."""
+    names = [rule.name for rule in WORKFLOW_RULES]
+    assert all(type(name) is RuleId for name in names)
+    assert len(names) == len(set(names))
 
 
 @pytest.mark.parametrize("mutation", list(_NIGHTLY_CONCURRENCY_MUTANTS.values()))
 def test_each_nightly_concurrency_defect_reds_the_rule(mutation: dict[str, object]) -> None:
     """One shared group cancels the schedule; cancel-in-progress: true always cancels it."""
-    rule = next(rule for rule in WORKFLOW_RULES if rule.name == RuleId.NIGHTLY_CONCURRENCY.value)
+    rule = next(rule for rule in WORKFLOW_RULES if rule.name is RuleId.NIGHTLY_CONCURRENCY)
     findings = list(rule.check(workflow("nightly").model_copy(update=mutation)))
     assert findings
 
 
 def test_the_live_nightly_concurrency_satisfies_its_rule() -> None:
     """The quiet side: the repository's own nightly.yml yields no concurrency finding."""
-    rule = next(rule for rule in WORKFLOW_RULES if rule.name == RuleId.NIGHTLY_CONCURRENCY.value)
+    rule = next(rule for rule in WORKFLOW_RULES if rule.name is RuleId.NIGHTLY_CONCURRENCY)
     assert not list(rule.check(workflow("nightly")))
 
 
 @pytest.mark.parametrize(
     ("rule", "stem", "rule_id"),
     [
-        (nightly_artifacts, "nightly", RuleId.NIGHTLY_ARTIFACTS.value),
-        (weekly_artifacts, "weekly", RuleId.WEEKLY_ARTIFACTS.value),
+        (nightly_artifacts, "nightly", RuleId.NIGHTLY_ARTIFACTS),
+        (weekly_artifacts, "weekly", RuleId.WEEKLY_ARTIFACTS),
     ],
 )
 def test_artifact_bites_names_missing_artifacts(rule, stem, rule_id) -> None:
@@ -328,11 +327,11 @@ def test_artifact_bites_names_missing_artifacts(rule, stem, rule_id) -> None:
     broken = wf.model_copy(update={"jobs": jobs})
     findings = list(rule(broken))
     assert findings
-    assert findings[0].rule == rule_id
+    assert findings[0].rule is rule_id
 
 
 def test_an_escaped_unquoted_export_value_is_honoured() -> None:
-    filtered = _mutate(steps=(_step(name="Bite", run="export PYTEST_ADDOPTS=-m\\ slow; pytest"),))
+    filtered = mutate_sample(steps=(step_with(name="Bite", run="export PYTEST_ADDOPTS=-m\\ slow; pytest"),))
     assert not list(no_bare_pytest(parent_workflow(filtered), filtered))
 
 
@@ -342,24 +341,26 @@ def test_quoted_parentheses_do_not_change_scope() -> None:
         "(export PYTEST_ADDOPTS=\"-m 'not (browser or slow)'\"; pytest)",
         'then (export PYTEST_ADDOPTS="-m slow"; pytest)',
     ):
-        filtered = _mutate(steps=(_step(name="Bite", run=run),))
+        filtered = mutate_sample(steps=(step_with(name="Bite", run=run),))
         assert not list(no_bare_pytest(parent_workflow(filtered), filtered)), run
 
 
 def test_an_export_inside_the_same_subshell_filters_its_pytest() -> None:
-    scoped = _mutate(steps=(_step(name="Bite", run='(export PYTEST_ADDOPTS="-m slow"; pytest)'),))
+    scoped = mutate_sample(steps=(step_with(name="Bite", run='(export PYTEST_ADDOPTS="-m slow"; pytest)'),))
     assert not list(no_bare_pytest(parent_workflow(scoped), scoped))
 
 
 def test_an_export_only_filters_subsequent_invocations() -> None:
-    ordered = _mutate(steps=(_step(name="Bite", run='pytest; export PYTEST_ADDOPTS="-m slow"; pytest'),))
+    ordered = mutate_sample(
+        steps=(step_with(name="Bite", run='pytest; export PYTEST_ADDOPTS="-m slow"; pytest'),)
+    )
     assert len(list(no_bare_pytest(parent_workflow(ordered), ordered))) == 1
 
 
 def test_a_nested_quote_export_value_is_honoured() -> None:
-    filtered = _mutate(
+    filtered = mutate_sample(
         steps=(
-            _step(
+            step_with(
                 name="Bite",
                 run="export PYTEST_ADDOPTS=\"-m 'not (browser or slow)'\"; pytest",
             ),
@@ -369,22 +370,22 @@ def test_a_nested_quote_export_value_is_honoured() -> None:
 
 
 def test_two_pytest_invocations_yield_two_findings() -> None:
-    mixed = _mutate(steps=(_step(name="Bite", run="pytest -m slow; pytest"),))
+    mixed = mutate_sample(steps=(step_with(name="Bite", run="pytest -m slow; pytest"),))
     assert len(list(no_bare_pytest(parent_workflow(mixed), mixed))) == 1
-    broken = _mutate(steps=(_step(name="Bite", run="pytest; pytest"),))
+    broken = mutate_sample(steps=(step_with(name="Bite", run="pytest; pytest"),))
     assert len(list(no_bare_pytest(parent_workflow(broken), broken))) == 2
 
 
 def test_a_job_with_a_direct_pytest_must_use_the_door() -> None:
-    broken = _mutate(steps=(_step(name="Bite", run="pytest"),))
+    broken = mutate_sample(steps=(step_with(name="Bite", run="pytest"),))
     assert list(uses_tests_door(parent_workflow(broken), broken))
 
 
 def test_a_door_step_without_if_is_clean() -> None:
-    clean = _mutate(
+    clean = mutate_sample(
         steps=(
-            _step(name="Door", uses="$/.github/actions/run-tests"),
-            _step(name="Prove", run="true"),
+            step_with(name="Door", uses="$/.github/actions/run-tests"),
+            step_with(name="Prove", run="true"),
         )
     )
     assert not list(door_no_if(parent_workflow(clean), clean))
@@ -392,23 +393,25 @@ def test_a_door_step_without_if_is_clean() -> None:
 
 def test_a_door_step_with_if_false_is_refused() -> None:
     """Planting step-level if:false on the door must be named file:line."""
-    door = _step(name="Door", uses="$/.github/actions/run-tests").model_copy(update={"if": "${{ false }}"})
-    broken = _mutate(steps=(door, _step(name="Prove", run="true")))
+    door = step_with(name="Door", uses="$/.github/actions/run-tests").model_copy(
+        update={"if": "${{ false }}"}
+    )
+    broken = mutate_sample(steps=(door, step_with(name="Prove", run="true")))
     findings = list(door_no_if(parent_workflow(broken), broken))
     assert findings
-    assert findings[0].rule == "door-no-if"
+    assert findings[0].rule is RuleId.DOOR_NO_IF
     assert parent_workflow(broken).path.name in findings[0].message
 
 
 def test_a_direct_pytest_under_if_false_is_still_bare_pytest() -> None:
     """`if: false` does not bypass the sealed no-bare-pytest rule."""
-    base = _step(name="Bite", run="pytest")
-    broken = _mutate(steps=(base.model_copy(update={"if": "${{ false }}"}),))
+    base = step_with(name="Bite", run="pytest")
+    broken = mutate_sample(steps=(base.model_copy(update={"if": "${{ false }}"}),))
     assert list(no_bare_pytest(parent_workflow(broken), broken))
 
 
 def test_an_inline_marker_filter_is_not_a_bare_suite_run() -> None:
-    filtered = _mutate(steps=(_step(name="Bite", run="PYTEST_ADDOPTS='-m slow' pytest"),))
+    filtered = mutate_sample(steps=(step_with(name="Bite", run="PYTEST_ADDOPTS='-m slow' pytest"),))
     assert not list(no_bare_pytest(parent_workflow(filtered), filtered))
 
 
@@ -426,23 +429,24 @@ def test_publish_ancestry_cache_restore_is_named() -> None:
     broken = publish.model_copy(update={"steps": (*publish.steps, restore)})
     findings = list(publish_no_cache_restore(parent_workflow(broken), broken))
     assert findings
-    assert findings[0].rule == RuleId.PUBLISH_NO_CACHE_RESTORE.value
+    assert findings[0].rule is RuleId.PUBLISH_NO_CACHE_RESTORE
     assert "release.yml" in findings[0].message
     assert str(restore.line) in findings[0].message
 
 
 _PACKAGE = __name__.rsplit(".", 1)[0]
+_DECLARED_BY_CHECK = {rule.check: rule.name for rule in (*JOB_RULES, *WORKFLOW_RULES)}
 
 
-def _bite_name(target: object) -> str | None:
-    """The rule name a table entry or module global names, when it is a check."""
+def _bite_name(target: object) -> RuleId | None:
+    """The rule id a table entry or module global names, when it is a declared check."""
     check = getattr(target, "check", target)
-    return check.__name__.replace("_", "-") if isinstance(check, types.FunctionType) else None
+    return _DECLARED_BY_CHECK.get(check) if isinstance(check, types.FunctionType) else None
 
 
-def _test_bites(test: types.FunctionType, module: types.ModuleType) -> set[str]:
-    """The rule names one test registers: its table entries and its body calls."""
-    found: set[str | None] = set()
+def _test_bites(test: types.FunctionType, module: types.ModuleType) -> set[RuleId]:
+    """The rule ids one test registers: its table entries and its body calls."""
+    found: set[RuleId | None] = set()
     for mark in getattr(test, "pytestmark", ()):
         if mark.name == "parametrize" and len(mark.args) > 1:
             found |= {_bite_name(entry[0] if isinstance(entry, tuple) else entry) for entry in mark.args[1]}
@@ -450,13 +454,13 @@ def _test_bites(test: types.FunctionType, module: types.ModuleType) -> set[str]:
     return {name for name in found if name is not None}
 
 
-def _registered_bites() -> set[str]:
-    """Every rule an executing bite registers, derived from this package's modules.
+def _registered_bites() -> set[RuleId]:
+    """Every rule id an executing bite registers, derived from this package's modules.
 
     A bite registers through a parametrized entry naming its check, or through a
     body that calls it; deleting either removes the rule from this set.
     """
-    registered: set[str] = set()
+    registered: set[RuleId] = set()
     for info in pkgutil.iter_modules([str(pathlib.Path(__file__).parent)]):
         module = importlib.import_module(f"{_PACKAGE}.{info.name}")
         for name, test in vars(module).items():

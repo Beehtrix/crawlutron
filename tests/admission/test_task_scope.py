@@ -20,6 +20,7 @@ from crawlutron_admit.task_scope import (
 from tests.admission._task_scope_harness import (
     assert_lease_released,
     assert_task_is_registered_live,
+    assert_unregistered_refused,
     completes_on_cancel,
     fresh_scope,
     lease_scope,
@@ -59,17 +60,25 @@ async def test_stop_grace_exceeded_refuses_by_name_without_hanging() -> None:
 
 async def test_stop_of_unregistered_target_refuses_with_typed_fields() -> None:
     async with lease_scope() as (_, scope, _):
-        stray = asyncio.create_task(never())
-        foreign = Handle(id="never-registered", task=stray)
-        try:
-            with pytest.raises(ScopeRefused) as caught:
-                await scope.stop(foreign, Grace(0.1))
-            assert caught.value.reason is RefusalReason.TARGET_NOT_REGISTERED
-            assert caught.value.limit == scope.registry.limit
-            assert caught.value.retry_after == scope.registry.retry_after
-        finally:
-            stray.cancel()
-            await asyncio.wait_for(asyncio.gather(stray, return_exceptions=True), 1.0)
+        await assert_unregistered_refused(scope)
+
+
+async def test_the_unregistered_cleanup_is_bounded_by_the_hang_guard(monkeypatch) -> None:
+    """Kills the mutant that drops wait_for from assert_unregistered_refused's cleanup."""
+    from tests.admission import _task_scope_harness as harness
+
+    recorded: list[float] = []
+    real_wait_for = asyncio.wait_for
+
+    async def recording_wait_for(awaitable, timeout):
+        recorded.append(timeout)
+        return await real_wait_for(awaitable, timeout)
+
+    async with lease_scope() as (_, scope, _):
+        monkeypatch.setattr(harness.asyncio, "wait_for", recording_wait_for)
+        monkeypatch.setattr(harness, "HANG_GUARD_SECONDS", 4.25)
+        await assert_unregistered_refused(scope)
+        assert recorded == [4.25]
 
 
 async def test_repeated_stop_of_known_handle_is_idempotent() -> None:

@@ -14,8 +14,13 @@ from tests._support._jscpd_report_types import JscpdDuplicate, JscpdLocation
 
 
 def stub_resolver_probe(monkeypatch) -> None:
-    """Accept the resolver's venv preprobe; these stubs model the scan, not resolution."""
+    """Accept the resolver's tool lookup and venv preprobe; these stubs model the scan, not resolution."""
     monkeypatch.setattr(ex, "_probe", lambda candidate: True)
+    monkeypatch.setattr(
+        res,
+        "require_repo_tool",
+        lambda service_root, name: str(service_root / ".venv" / "bin" / name),
+    )
 
 
 def answer_version_preprobe(command: list[str]) -> object | None:
@@ -137,13 +142,8 @@ def _sources_found(sources: int | dict[str, int], roots: list[str]) -> int:
     return sources
 
 
-def _ledger_door(monkeypatch, ledger: dict[str, int] | None) -> None:
-    """Hand the gate a ledger, and a test-tree census that a stub owns.
-
-    The real census is a walk of the live tree, so a sandbox with fewer files would
-    read as a scan that saw nothing; a stub keeps this file's rows about the stub.
-    """
-    monkeypatch.setattr(gate, "_load_ledger", lambda: dict(ledger or {}))
+def _scan_scope_door(monkeypatch) -> None:
+    """Pin the test-tree census to a stub so sandbox source counts stay about the stub."""
     monkeypatch.setattr(gate, "_test_tree_source_count", lambda: 1)
 
 
@@ -155,7 +155,6 @@ def _stub_report(
     hidden: dict[str, int] | None = None,
     extra: int = 0,
     seen: list[set[str]] | None = None,
-    ledger: dict[str, int] | None = None,
 ) -> list[list[str]]:
     """Model jscpd over the declared scope: ``sources`` verdicts, pins as their hiding.
 
@@ -167,7 +166,7 @@ def _stub_report(
     commands: list[list[str]] = []
     _intercept_declared_files(monkeypatch, duplicates)
     stub_resolver_probe(monkeypatch)
-    _ledger_door(monkeypatch, ledger)
+    _scan_scope_door(monkeypatch)
 
     def seen_sources(command, roots) -> int | None:
         """``None`` for the verdict scan, which falls back to the caller's count; the
@@ -194,6 +193,7 @@ def _stub_report(
                 "total": {
                     "sources": _sources_found(sources, roots) if verdict_sources is None else verdict_sources,
                     "percentage": percentage,
+                    "lines": 2000,
                     "duplicatedLines": 5 * len(scoped),
                 }
             },
@@ -232,14 +232,27 @@ def _roots_of(command: list[str]) -> list[str]:
     return [argument for argument in positionals if argument in _KNOWN_ROOTS]
 
 
+def _clone_tree(tmp_path: Path, monkeypatch, first: str, second: str):
+    (tmp_path / "tests").mkdir(exist_ok=True)
+    for name, body in (("alpha.py", first), ("beta.py", second)):
+        (tmp_path / "tests" / name).write_text(body, encoding="utf-8")
+    monkeypatch.setattr(res, "SERVICE_ROOT", tmp_path)
+    monkeypatch.setattr(gate, "SERVICE_ROOT", tmp_path)
+    lines = len(first.splitlines())
+    return _duplicate("tests/alpha.py", "tests/beta.py", fragment="imports", start=1, end=lines)
+
+
 def _duplicate(
     first_path: str = "packages/core/crawlutron/new.py",
     second_path: str = "packages/core/crawlutron/other.py",
     fragment: str = "duplicate",
+    *,
+    start: int = 10,
+    end: int = 20,
 ) -> JscpdDuplicate:
     return {
-        "firstFile": {"name": first_path, "start": 10, "end": 20},
-        "secondFile": {"name": second_path, "start": 30, "end": 40},
+        "firstFile": {"name": first_path, "start": start, "end": end},
+        "secondFile": {"name": second_path, "start": start, "end": end},
         "fragment": fragment,
     }
 

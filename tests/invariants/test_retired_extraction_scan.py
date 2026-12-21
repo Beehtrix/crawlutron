@@ -9,9 +9,9 @@ import pytest
 
 from crawlutron.models.crawl_extraction_method import CrawlExtractionMethod
 from crawlutron.vocabulary.extraction import EXTRACTION_DESCRIPTIONS
+from tests.chokepoint_walks import numbered_lines
 from tests.invariants import _doc_source_scans as scans
 
-_BACKTICK = re.compile(r"`[^`\n]*`")
 _REMOVED_LIBS = ("markitdown", "markdownify")
 _DELETED_METHOD = "trafilatura"
 #: The value as a whole word: ``dom`` and ``(dom``, never ``html_dom`` or ``dom_text``.
@@ -29,14 +29,45 @@ def _removed_from_lock() -> tuple[str, ...]:
     return tuple(name for name in _REMOVED_LIBS if f'name = "{name}"' in lock)
 
 
+def _strip_backtick_spans(text: str) -> str:
+    """The text with each backticked span removed, matching a raw line scan."""
+    kept: list[str] = []
+    cursor = 0
+    while True:
+        start = text.find("`", cursor)
+        if start < 0:
+            kept.append(text[cursor:])
+            return "".join(kept)
+        end = text.find("`", start + 1)
+        if end < 0:
+            kept.append(text[cursor:])
+            return "".join(kept)
+        kept.append(text[cursor:start])
+        cursor = end + 1
+
+
+def _words(text: str) -> set[str]:
+    """Lower-case word tokens where underscore counts as a word character."""
+    words: set[str] = set()
+    current: list[str] = []
+    for char in text:
+        if char.isalnum() or char == "_":
+            current.append(char.lower())
+        elif current:
+            words.add("".join(current))
+            current = []
+    if current:
+        words.add("".join(current))
+    return words
+
+
 def _stale_extraction_offenders(text: str, document: str) -> list[str]:
-    offenders: list[str] = []
-    for number, raw in enumerate(text.splitlines(), start=1):
-        prose = _BACKTICK.sub("", raw).lower()
-        for name in _REMOVED_LIBS:
-            if re.search(rf"\b{name}\b", prose):
-                offenders.append(f"{document}:{number}: names removed extraction library {name!r}")
-    return offenders
+    return [
+        f"{document}:{number}: names removed extraction library {name!r}"
+        for number, raw in numbered_lines(text)
+        for name in _REMOVED_LIBS
+        if name in _words(_strip_backtick_spans(raw))
+    ]
 
 
 def _description_offenders(descriptions: dict[str, str]) -> list[str]:
@@ -230,11 +261,14 @@ def test_the_retired_dom_gate_bites_a_described_value():
     assert any(hit.startswith("EXTRACTION_DESCRIPTIONS[dom]:") for hit in offenders), offenders
 
 
-def test_the_retired_dom_gate_bites_a_source_literal(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
-    root = "packages/core/src/crawlutron"
-    scans.imitate_live_sources(tmp_path, root, 'EXTRACTION_DOM: str = "dom"\n')
+def _imitate_and_point(tmp_path, monkeypatch, root: str, body: str) -> None:
+    scans.imitate_live_sources(tmp_path, root, body)
     monkeypatch.setattr(f"{scans.__name__}.REPO_ROOT", tmp_path)
     monkeypatch.setattr(f"{scans.__name__}.import_roots", lambda: (root,))
+
+
+def test_the_retired_dom_gate_bites_a_source_literal(tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch):
+    _imitate_and_point(tmp_path, monkeypatch, "packages/core/src/crawlutron", 'EXTRACTION_DOM: str = "dom"\n')
     offenders = _dom_offenders(["full", "document"], {})
     assert any("revived deleted extraction value 'dom'" in hit for hit in offenders), offenders
 
@@ -242,10 +276,12 @@ def test_the_retired_dom_gate_bites_a_source_literal(tmp_path: pathlib.Path, mon
 def test_the_retired_dom_gate_bites_an_advertised_roster(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ):
-    root = "packages/mcp/src/crawlutron_mcp"
-    scans.imitate_live_sources(tmp_path, root, 'HINT = "extraction (full, document, dom)"\n')
-    monkeypatch.setattr(f"{scans.__name__}.REPO_ROOT", tmp_path)
-    monkeypatch.setattr(f"{scans.__name__}.import_roots", lambda: (root,))
+    _imitate_and_point(
+        tmp_path,
+        monkeypatch,
+        "packages/mcp/src/crawlutron_mcp",
+        'HINT = "extraction (full, document, dom)"\n',
+    )
     offenders = _dom_offenders(["full", "document"], {})
     assert any("revived deleted extraction value 'dom'" in hit for hit in offenders), offenders
 
@@ -257,25 +293,20 @@ def test_the_retired_dom_gate_bites_an_advertised_roster(
 def test_the_retired_dom_roster_bite_is_order_independent(
     roster: str, tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ):
-    root = "packages/mcp/src/crawlutron_mcp"
-    scans.imitate_live_sources(tmp_path, root, f'HINT = "{roster}"\n')
-    monkeypatch.setattr(f"{scans.__name__}.REPO_ROOT", tmp_path)
-    monkeypatch.setattr(f"{scans.__name__}.import_roots", lambda: (root,))
+    _imitate_and_point(tmp_path, monkeypatch, "packages/mcp/src/crawlutron_mcp", f'HINT = "{roster}"\n')
     assert _dom_offenders(["full", "document"], {}), f"{roster!r} escaped the roster matcher"
 
 
 def test_the_retired_dom_value_stays_quiet_on_real_symbols(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ):
-    root = "packages/extract/src/crawlutron_extract"
-    scans.imitate_live_sources(
+    _imitate_and_point(
         tmp_path,
-        root,
+        monkeypatch,
+        "packages/extract/src/crawlutron_extract",
         "from crawlutron_extract.html_dom import build_dom, DOMNode\n"
         "def _match(dom, selectors):\n    return extract_records(dom, selectors)\n",
     )
-    monkeypatch.setattr(f"{scans.__name__}.REPO_ROOT", tmp_path)
-    monkeypatch.setattr(f"{scans.__name__}.import_roots", lambda: (root,))
     offenders = _dom_offenders(["full", "document"], {}, {})
     assert not offenders, offenders
 

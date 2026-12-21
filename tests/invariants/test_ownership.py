@@ -8,7 +8,15 @@ import ast
 import pathlib
 
 from tests.chokepoint_paths import APP_ROOT
-from tests.chokepoint_walks import call_nodes, nodes_of, offender_at, subscript_reads, with_blocks
+from tests.chokepoint_walks import (
+    assignment_calls,
+    call_nodes,
+    nodes_of,
+    offender_at,
+    subscript_reads,
+    target_names,
+    with_blocks,
+)
 from tests.invariants._shared import function_defs
 from tests.rules import Bites, Registry, Rule
 
@@ -60,18 +68,12 @@ _THREADING_LOCK_CONSTRUCTORS = frozenset({"Lock", "RLock", "Condition", "Semapho
 def _threading_lock_bindings(tree: ast.AST) -> set[str]:
     """Names/attributes bound to threading lock-family constructors."""
     names: set[str] = set()
-    for node in nodes_of(tree):
-        if not isinstance(node, ast.Assign) or not isinstance(node.value, ast.Call):
-            continue
-        func = node.value.func
+    for node, call in assignment_calls(tree):
+        func = call.func
         ctor = getattr(func, "attr", None) or getattr(func, "id", None)
         if ctor not in _THREADING_LOCK_CONSTRUCTORS:
             continue
-        for target in node.targets:
-            if isinstance(target, ast.Name):
-                names.add(target.id)
-            elif isinstance(target, ast.Attribute):
-                names.add(target.attr)
+        names.update(target_names(node.targets))
     return names
 
 

@@ -30,6 +30,7 @@ from tests._walk_primitives import (
     parsed_source,
 )
 from tests.chokepoint_paths import REPO_ROOT, TRANSPORT_DIR, relative_posix
+from tests.chokepoint_walks import assignments, literal_text
 
 _MARKER = "x-crawlutron-egress-refusal"
 _FAKE = "dial-failed"
@@ -72,15 +73,19 @@ def _mock_cffi_session(monkeypatch, response) -> None:
     monkeypatch.setattr(http_client_pool, "get_cffi_session", lambda: _Session())
 
 
+def _origin_answer(seen, content=b"", *, status: int = 200):
+    def answer(request: httpx.Request) -> httpx.Response:
+        if seen is not None:
+            seen.append(request)
+        return httpx.Response(status, headers={_MARKER: _FAKE}, content=content)
+
+    return answer
+
+
 async def test_https_origin_marker_is_yielded_by_pooled_httpx(monkeypatch) -> None:
     """An HTTPS origin's marker is origin data, never a proxy ConnectError."""
     seen: list[httpx.Request] = []
-
-    def answer(request: httpx.Request) -> httpx.Response:
-        seen.append(request)
-        return httpx.Response(200, headers={_MARKER: _FAKE}, content=b"origin-httpx")
-
-    _mock_http_client(monkeypatch, answer)
+    _mock_http_client(monkeypatch, _origin_answer(seen, b"origin-httpx"))
     process_state.reset_all_process_state()
     try:
         facade = http_client_pool.get_async_http_client()
@@ -130,11 +135,8 @@ async def test_https_webhook_marker_is_delivered_once(monkeypatch) -> None:
 async def test_http_origin_marker_still_raises_connect_error(monkeypatch) -> None:
     """A plain-HTTP proxy refusal keeps its transport-error meaning."""
 
-    def answer(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(502, headers={_MARKER: _FAKE})
-
-    _mock_http_client(monkeypatch, answer)
     process_state.reset_all_process_state()
+    _mock_http_client(monkeypatch, _origin_answer(None, status=502))
     try:
         facade = http_client_pool.get_async_http_client()
         request = FetchRequest(headers={}, url=canonical(f"http://{_LOGICAL}/page"), timeout_seconds=5.0)
@@ -169,38 +171,20 @@ _DOOR_FILE = "packages/core/src/crawlutron/transport/transport.py"
 _DOOR_METHOD = "is_proxy_dial_failure"
 
 
-def _folded_constant(node: ast.AST) -> object | None:
-    """Fold a literal Add chain to one constant; None for anything dynamic."""
-    if isinstance(node, ast.Constant):
-        return node.value
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        left, right = _folded_constant(node.left), _folded_constant(node.right)
-        if isinstance(left, str) and isinstance(right, str):
-            return left + right
-    return None
-
-
 def _marker_names(tree: ast.Module) -> set[str]:
     """Module constants holding the marker, so indirection cannot dodge the gate."""
     names: set[str] = set()
-    targets: list[ast.expr]
-    value: ast.expr | None
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            targets, value = node.targets, node.value
-        elif isinstance(node, ast.AnnAssign):
-            targets, value = [node.target], node.value
-        else:
+    for _node, target, value in assignments(tree.body):
+        if value is None or literal_text(value) != _MARKER:
             continue
-        if value is None or _folded_constant(value) != _MARKER:
-            continue
-        names.update(target.id for target in targets if isinstance(target, ast.Name))
+        if isinstance(target, ast.Name):
+            names.add(target.id)
     return names
 
 
 def _is_marker(node: ast.AST, names: set[str]) -> bool:
     """True when an expression carries the marker directly or by module constant."""
-    if _folded_constant(node) == _MARKER:
+    if literal_text(node) == _MARKER:
         return True
     return isinstance(node, ast.Name) and node.id in names
 

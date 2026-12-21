@@ -13,7 +13,6 @@ import re
 from urllib.parse import parse_qsl, urlparse, urlsplit
 
 import httpx
-import pytest
 
 from crawlutron.models.webhook_target import WebhookTarget
 from crawlutron.service import webhooks
@@ -24,8 +23,6 @@ from safe_url.url_redaction import is_secret_name
 from tests._fuzz_corpus import byte_samples, corpus, mutations, text_samples, walk, walk_async
 from tests._webhook_doubles import record_webhook_delivery
 from tests.fuzz._edge_table import edges
-
-pytestmark = pytest.mark.fuzz
 
 SEED = 20260504
 SECRET = "fuzz-webhook-secret"
@@ -150,20 +147,21 @@ def test_a_secret_named_query_parameter_is_refused_on_a_clean_host() -> None:
             raise AssertionError(f"a secret-named parameter was admitted: {raw}")
 
 
-async def test_a_short_digest_is_reported(monkeypatch) -> None:
-    """The signer arm bites: a digest that is not 64 hex characters is the violation."""
+async def _assert_digest_reported(monkeypatch, digest) -> None:
     posts = record_webhook_delivery(monkeypatch)
     monkeypatch.setenv("CRAWLUTRON_WEBHOOK_SECRET", SECRET)
-    monkeypatch.setattr(hmac, "new", lambda *args, **kwargs: _ShortDigest())
+    monkeypatch.setattr(hmac, "new", lambda *args, **kwargs: digest)
     assert await _deliver(posts, b"{}") is not None
+
+
+async def test_a_short_digest_is_reported(monkeypatch) -> None:
+    """The signer arm bites: a digest that is not 64 hex characters is the violation."""
+    await _assert_digest_reported(monkeypatch, _ShortDigest())
 
 
 async def test_a_signature_that_ignores_the_payload_is_reported(monkeypatch) -> None:
     """The payload-binding arm bites: a constant digest verifies shape and nothing else."""
-    posts = record_webhook_delivery(monkeypatch)
-    monkeypatch.setenv("CRAWLUTRON_WEBHOOK_SECRET", SECRET)
-    monkeypatch.setattr(hmac, "new", lambda *args, **kwargs: _ConstantDigest())
-    assert await _deliver(posts, b"{}") is not None
+    await _assert_digest_reported(monkeypatch, _ConstantDigest())
 
 
 def test_a_scheme_door_that_admits_http_is_reported(monkeypatch) -> None:

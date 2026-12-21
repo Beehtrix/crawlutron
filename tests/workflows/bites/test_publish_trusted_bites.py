@@ -5,8 +5,9 @@ from __future__ import annotations
 import pytest
 
 from tests.workflows._model import Job, PermissionLevel, PermissionScope, Step, Workflow, workflow
-from tests.workflows._policy import Finding
+from tests.workflows._policy import Finding, RuleId
 from tests.workflows._publish_rules import publish_trusted_only
+from tests.workflows.bites._workflow_fixture import release_workflow
 
 _PIN = "a" * 40
 _TOKEN = "${{ secrets.TOKEN }}"
@@ -39,16 +40,7 @@ def _job(*steps: Step, **fields: object) -> Job:
 
 
 def _workflow(job: Job, env: dict[str, object] | None = None) -> Workflow:
-    raw: dict[str, object] = {
-        "stem": "release",
-        "path": ".github/workflows/release.yml",
-        "name": "release",
-        "on": {"push": {}},
-        "jobs": {job.key: job},
-    }
-    if env is not None:
-        raw["env"] = env
-    return Workflow.create(raw)
+    return release_workflow((job,), env=env)
 
 
 def _findings(**fields: object) -> list[Finding]:
@@ -74,7 +66,7 @@ def test_an_env_wired_credential_is_named(key: str) -> None:
     """Docker-action inputs arrive as env: a token with no with.password still counts."""
     findings = _findings_with_env({key: _TOKEN}, permissions=_GRANTED)
     assert findings, f"{key} wired a credential and the rule stayed quiet"
-    assert findings[0].rule == "publish-trusted-only"
+    assert findings[0].rule is RuleId.PUBLISH_TRUSTED_ONLY
     assert key in findings[0].message
     assert "release.yml:130" in findings[0].message
 
@@ -109,7 +101,7 @@ def test_a_wired_password_is_named(password: str) -> None:
     """Any password value, secret or literal, disables the secretless flow."""
     findings = _findings_with({"packages-dir": "dist/", "password": password})
     assert findings
-    assert findings[0].rule == "publish-trusted-only"
+    assert findings[0].rule is RuleId.PUBLISH_TRUSTED_ONLY
     assert "wires a password" in findings[0].message
     assert "release.yml:130" in findings[0].message
 

@@ -13,6 +13,7 @@ import pytest
 
 from tests._walk_primitives import canonical_tree
 from tests.chokepoint_paths import APP_ROOTS, MCP_ROOT, relative_posix
+from tests.chokepoint_walks import from_imports, imported_module_names, plain_imports
 
 #: The service's own implementation layers: a library protocol module importing one is a
 #: second implementation, and an app module importing one is the boundary defect.
@@ -96,8 +97,8 @@ def _refused(dotted: str) -> bool:
 def _forbidden_imports(tree: ast.AST) -> frozenset[str]:
     """Every refused import a parsed module carries, at any nesting depth."""
     refused: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module is not None and not node.level:
+    for node in from_imports(tree):
+        if node.module is not None and not node.level:
             if _refused(node.module):
                 refused.add(node.module)
             if node.module == "crawlutron_mcp":
@@ -106,20 +107,14 @@ def _forbidden_imports(tree: ast.AST) -> frozenset[str]:
                     for alias in node.names
                     if alias.name in _unimportable_stems()
                 )
-        elif isinstance(node, ast.Import):
-            refused.update(alias.name for alias in node.names if _refused(alias.name))
+    for plain_node in plain_imports(tree):
+        refused.update(alias.name for alias in plain_node.names if _refused(alias.name))
     return frozenset(refused)
 
 
 def _import_names(tree: ast.AST) -> frozenset[str]:
     """Every absolute dotted module a parsed module imports, refused or not."""
-    names: set[str] = set()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.module is not None and not node.level:
-            names.add(node.module)
-        elif isinstance(node, ast.Import):
-            names.update(alias.name for alias in node.names)
-    return frozenset(names)
+    return imported_module_names(tree)
 
 
 def _imported_modules(path: pathlib.Path) -> frozenset[str]:

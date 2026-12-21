@@ -102,12 +102,16 @@ def _tracked_provider(
     return tracker, resolved, calls
 
 
+async def _refused_at_quota(tracker) -> None:
+    with pytest.raises(QuotaRefusal):
+        await _admitted_search(tracker, _caller("k1", 1))
+
+
 async def test_a_caller_at_quota_never_reaches_the_provider(monkeypatch: pytest.MonkeyPatch):
     """At the concurrency budget the search is refused before the provider resolves."""
     tracker, resolved, calls = _tracked_provider(monkeypatch)
     await _spend(tracker, "k1", 1)
-    with pytest.raises(QuotaRefusal):
-        await _admitted_search(tracker, _caller("k1", 1))
+    await _refused_at_quota(tracker)
     assert resolved == []
     assert calls == []
 
@@ -126,8 +130,7 @@ async def test_a_refused_search_consumes_no_budget(monkeypatch: pytest.MonkeyPat
     """The refusal spends nothing: with the spent slot returned, the caller is admitted."""
     tracker, resolved, calls = _tracked_provider(monkeypatch)
     await _spend(tracker, "k1", 1)
-    with pytest.raises(QuotaRefusal):
-        await _admitted_search(tracker, _caller("k1", 1))
+    await _refused_at_quota(tracker)
     await tracker.release("k1")
     response = await _admitted_search(tracker, _caller("k1", 1))
     assert response.success is True, response
