@@ -1,4 +1,4 @@
-"""The release render owns SECURITY.md and every internal pin (#2016)."""
+"""The release render owns SECURITY.md, every internal pin and shared metadata (#2016, #2395)."""
 
 from __future__ import annotations
 
@@ -10,48 +10,40 @@ import pytest
 from scripts import render_release_pins
 from tests._walk_primitives import read_file_text
 from tests.chokepoint_paths import REPO_ROOT
+from utils.paths import file_bytes
 
 _WORKFLOW = REPO_ROOT / ".github/workflows/release-please.yml"
 
-
-def _write_tree(root: Path, *, pin: str, security_line: str) -> None:
-    """A bumped release tree: manifest at 0.6.0, pins and table still at 0.5."""
-    (root / "packages/core").mkdir(parents=True, exist_ok=True)
-    (root / "packages/extract").mkdir(parents=True, exist_ok=True)
-    (root / ".release-please-manifest.json").write_text(
-        json.dumps({".": "0.6.0", "packages/core": "0.6.0", "packages/extract": "0.6.0"}),
-        encoding="utf-8",
-    )
-    packages = {
-        path: {"package-name": name}
-        for path, name in (
-            (".", "crawlutron"),
-            ("packages/core", "sample-core"),
-            ("packages/extract", "sample-extract"),
-        )
-    }
-    (root / "release-please-config.json").write_text(json.dumps({"packages": packages}), encoding="utf-8")
-    (root / "pyproject.toml").write_text(
-        '[project]\nname = "crawlutron"\nversion = "0.6.0"\n'
-        f'dependencies = ["sample-core{pin}", "sample-extract{pin}"]\n'
-        '[tool.uv.workspace]\nmembers = ["packages/*"]\n',
-        encoding="utf-8",
-    )
-    (root / "packages/core/pyproject.toml").write_text(
-        f'[project]\nname = "sample-core"\nversion = "0.6.0"\ndependencies = ["sample-extract{pin}"]\n',
-        encoding="utf-8",
-    )
-    (root / "packages/extract/pyproject.toml").write_text(
-        '[project]\nname = "sample-extract"\nversion = "0.6.0"\ndependencies = []\n',
-        encoding="utf-8",
-    )
-    (root / "SECURITY.md").write_text(
-        "# Security Policy\n\n<!-- SUPPORTED_VERSIONS:BEGIN -->\n"
-        "| Version | Supported     |\n|---------|---------------|\n"
-        f"| {security_line}.x   | Yes (current) |\n| < {security_line}   | No            |\n"
-        "<!-- SUPPORTED_VERSIONS:END -->\n",
-        encoding="utf-8",
-    )
+from tests.release._pin_tree import (
+    CLASSIFIER_BLOCK as _CLASSIFIER_BLOCK,
+)
+from tests.release._pin_tree import (
+    URLS_BLOCK as _URLS_BLOCK,
+)
+from tests.release._pin_tree import (
+    assert_matches_root as _assert_matches_root,
+)
+from tests.release._pin_tree import (
+    member_text_without_metadata as _member_text_without_metadata,
+)
+from tests.release._pin_tree import (
+    plant_member as _plant_member,
+)
+from tests.release._pin_tree import (
+    project as _project,
+)
+from tests.release._pin_tree import (
+    register_member as _register_member,
+)
+from tests.release._pin_tree import (
+    root_manifest as _root_manifest,
+)
+from tests.release._pin_tree import (
+    write_tree as _write_tree,
+)
+from tests.release._pin_tree import (
+    written as _written,
+)
 
 
 def test_check_names_every_stale_file_and_render_clears_it(tmp_path: Path) -> None:
@@ -84,25 +76,6 @@ def test_an_unrenderable_internal_pin_is_refused_loudly(tmp_path: Path) -> None:
     _write_tree(tmp_path, pin="~=0.5.0", security_line="0.6")
     with pytest.raises(ValueError, match="not a >=/== pin"):
         render_release_pins.check(tmp_path)
-
-
-def _plant_member(root: Path, path: str, name: str, version: str, pin: str) -> None:
-    """One package directory with a manifest and one internal pin."""
-    (root / path).mkdir(parents=True, exist_ok=True)
-    (root / path / "pyproject.toml").write_text(
-        f'[project]\nname = "{name}"\nversion = "{version}"\ndependencies = ["sample-core{pin}"]\n',
-        encoding="utf-8",
-    )
-
-
-def _register_member(root: Path, path: str, name: str) -> None:
-    """Add one path to the manifest and config, leaving the workspace glob alone."""
-    manifest = json.loads(read_file_text(root / ".release-please-manifest.json"))
-    manifest[path] = "0.6.0"
-    (root / ".release-please-manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-    config = json.loads(read_file_text(root / "release-please-config.json"))
-    config["packages"][path] = {"package-name": name}
-    (root / "release-please-config.json").write_text(json.dumps(config), encoding="utf-8")
 
 
 def test_a_package_dir_the_workspace_does_not_declare_is_never_rendered(tmp_path: Path) -> None:
@@ -142,24 +115,237 @@ def test_an_undeclared_workspace_member_is_reported_before_any_file_is_touched(t
     assert read_file_text(tmp_path / "pyproject.toml") == before
 
 
+def test_missing_member_metadata_is_rendered_from_the_root(tmp_path: Path) -> None:
+    """Kills mutant: skipping metadata render for a member that lacks the fields."""
+    _write_tree(tmp_path, pin=">=0.6.0", security_line="0.6")
+    member = tmp_path / "packages/extract/pyproject.toml"
+    member.write_text(_member_text_without_metadata(), encoding="utf-8")
+    before = read_file_text(member)
+    root_project = _project(tmp_path / "pyproject.toml")
+    other_before = read_file_text(tmp_path / "packages/core/pyproject.toml")
+    assert {path.relative_to(tmp_path).as_posix() for path in render_release_pins.check(tmp_path)} == {
+        "packages/extract/pyproject.toml"
+    }
+    assert _written(tmp_path) == {"packages/extract/pyproject.toml"}
+    after = read_file_text(member)
+    assert after != before
+    _assert_matches_root(member, root_project)
+    assert read_file_text(tmp_path / "packages/core/pyproject.toml") == other_before
+    assert render_release_pins.check(tmp_path) == []
+
+
+def test_inserting_missing_metadata_preserves_member_comments_and_layout(tmp_path: Path) -> None:
+    """Kills mutant: dropping comments while inserting absent metadata blocks."""
+    _write_tree(tmp_path, pin=">=0.6.0", security_line="0.6")
+    member = tmp_path / "packages/core/pyproject.toml"
+    member.write_text(
+        '[project]\n# keep project comment\nname = "sample-core"\nversion = "0.6.0"\n'
+        'dependencies = ["sample-extract>=0.6.0"]\n\n'
+        "[tool.hatch.build.targets.wheel]\n# keep tool comment\n"
+        'packages = ["src/crawlutron"]\n',
+        encoding="utf-8",
+    )
+    render_release_pins.render(tmp_path)
+    text = read_file_text(member)
+    assert text.startswith(
+        "[project]\n"
+        + _CLASSIFIER_BLOCK
+        + '# keep project comment\nname = "sample-core"\nversion = "0.6.0"\n'
+        + 'dependencies = ["sample-extract>=0.6.0"]\n\n'
+    )
+    assert "[tool.hatch.build.targets.wheel]\n# keep tool comment\n" in text
+    assert text.endswith(_URLS_BLOCK)
+
+
+def test_divergent_metadata_is_replaced_in_place_and_comments_survive(tmp_path: Path) -> None:
+    """Kills mutant: rewriting a whole manifest from tomllib, dropping comments and order."""
+    _write_tree(tmp_path, pin=">=0.6.0", security_line="0.6")
+    member = tmp_path / "packages/core/pyproject.toml"
+    member.write_text(
+        '[project]\nname = "sample-core"\nversion = "0.6.0"\n'
+        "# keep classifier note\n"
+        "classifiers = [\n"
+        '    "Old ] :: [ Classifier",\n'
+        "]\n"
+        'dependencies = ["sample-extract>=0.6.0"]\n'
+        "# keep tail note\n\n"
+        "[project.urls]\n"
+        'Homepage = "https://old.invalid"\n\n'
+        "[project.scripts]\n"
+        "# keep tooling note\n"
+        'sample = "sample:main"\n',
+        encoding="utf-8",
+    )
+    before = read_file_text(member)
+    root_project = _project(tmp_path / "pyproject.toml")
+    assert _written(tmp_path) == {"packages/core/pyproject.toml"}
+    text = read_file_text(member)
+    assert text != before
+    for kept in (
+        "# keep classifier note",
+        "# keep tail note",
+        "# keep tooling note",
+        'name = "sample-core"',
+        'version = "0.6.0"',
+        'dependencies = ["sample-extract>=0.6.0"]',
+        '[project.scripts]\n# keep tooling note\nsample = "sample:main"',
+    ):
+        assert kept in text
+    assert "Old ] :: [ Classifier" not in text
+    assert "https://old.invalid" not in text
+    assert text.index("# keep classifier note") < text.index("classifiers = [")
+    assert text.index("classifiers = [") < text.index("dependencies =")
+    assert text.index("[project.urls]") < text.index("[project.scripts]")
+    _assert_matches_root(member, root_project)
+    assert _project(member)["scripts"] == {"sample": "sample:main"}
+    assert render_release_pins.check(tmp_path) == []
+
+
+def test_a_new_glob_member_receives_the_root_metadata(tmp_path: Path) -> None:
+    """Kills mutant: a hand list of members missing a newly globbed member."""
+    _write_tree(tmp_path, pin=">=0.6.0", security_line="0.6")
+    _plant_member(tmp_path, "packages/probe", "sample-probe", "0.6.0", ">=0.6.0")
+    _register_member(tmp_path, "packages/probe", "sample-probe")
+    probe = tmp_path / "packages/probe/pyproject.toml"
+    root_project = _project(tmp_path / "pyproject.toml")
+    assert _written(tmp_path) == {"packages/probe/pyproject.toml"}
+    _assert_matches_root(probe, root_project)
+    assert render_release_pins.check(tmp_path) == []
+
+
+@pytest.mark.parametrize(
+    ("classifiers_block", "urls_block", "needle"),
+    [
+        ("", _URLS_BLOCK, "project.classifiers"),
+        ("classifiers = []\n", _URLS_BLOCK, "project.classifiers"),
+        ('classifiers = "Beta"\n', _URLS_BLOCK, "project.classifiers"),
+        ("classifiers = [1]\n", _URLS_BLOCK, "project.classifiers"),
+        ('classifiers = [""]\n', _URLS_BLOCK, "project.classifiers"),
+        (_CLASSIFIER_BLOCK, "", "project.urls"),
+        (_CLASSIFIER_BLOCK, "[project.urls]\n", "project.urls"),
+        (_CLASSIFIER_BLOCK, "[project.urls]\nHomepage = 1\n", "project.urls"),
+        (_CLASSIFIER_BLOCK, '[project.urls]\nHomepage = ""\n', "project.urls"),
+        (_CLASSIFIER_BLOCK, '[project.urls]\n"" = "https://example.invalid"\n', "project.urls"),
+    ],
+    ids=[
+        "classifiers-missing",
+        "classifiers-empty",
+        "classifiers-scalar",
+        "classifiers-int-item",
+        "classifiers-empty-item",
+        "urls-missing-table",
+        "urls-empty-table",
+        "urls-int-value",
+        "urls-empty-value",
+        "urls-empty-key",
+    ],
+)
+def test_invalid_root_metadata_fails_loud_naming_the_root_field(
+    tmp_path: Path, classifiers_block: str, urls_block: str, needle: str
+) -> None:
+    """Kills mutant: accepting absent, empty or wrongly typed root metadata."""
+    _write_tree(tmp_path, pin=">=0.6.0", security_line="0.6")
+    (tmp_path / "pyproject.toml").write_text(
+        _root_manifest(">=0.6.0", classifiers_block=classifiers_block, urls_block=urls_block),
+        encoding="utf-8",
+    )
+    member = tmp_path / "packages/extract/pyproject.toml"
+    member.write_text(_member_text_without_metadata(), encoding="utf-8")
+    before = read_file_text(member)
+    with pytest.raises(ValueError) as check_error:
+        render_release_pins.check(tmp_path)
+    assert needle in str(check_error.value)
+    with pytest.raises(ValueError) as render_error:
+        render_release_pins.render(tmp_path)
+    assert needle in str(render_error.value)
+    assert read_file_text(member) == before
+
+
+def test_rendering_the_same_tree_twice_is_idempotent(tmp_path: Path) -> None:
+    """Kills mutant: a second render returning stale paths or rewriting member bytes."""
+    _write_tree(tmp_path, pin=">=0.6.0", security_line="0.6")
+    core = tmp_path / "packages/core/pyproject.toml"
+    extract = tmp_path / "packages/extract/pyproject.toml"
+    core.write_text(_member_text_without_metadata(), encoding="utf-8")
+    extract.write_text(_member_text_without_metadata(), encoding="utf-8")
+    before = {path: read_file_text(path) for path in (core, extract)}
+    written = _written(tmp_path)
+    assert written == {"packages/core/pyproject.toml", "packages/extract/pyproject.toml"}
+    after = {path: read_file_text(path) for path in (core, extract)}
+    assert all(after[path] != before[path] for path in after)
+    assert render_release_pins.render(tmp_path) == []
+    assert {path: read_file_text(path) for path in (core, extract)} == after
+    assert render_release_pins.check(tmp_path) == []
+
+
+def test_root_manifest_bytes_stay_identical_when_members_render(tmp_path: Path) -> None:
+    """Kills mutant: rendering or canonicalising metadata back into the root manifest."""
+    _write_tree(tmp_path, pin=">=0.6.0", security_line="0.6")
+    root_manifest = tmp_path / "pyproject.toml"
+    root_manifest.write_text(
+        '[project]\nname = "crawlutron"\nversion = "0.6.0"\nkeywords = ["sample"]\n'
+        'classifiers = ["Development Status :: 4 - Beta", "Programming Language :: Python :: 3.12"]\n'
+        'dependencies = ["sample-core>=0.6.0", "sample-extract>=0.6.0"]\n\n'
+        "[project.urls]\n# keep this root comment\n"
+        'Homepage = "https://example.invalid/sample"\n'
+        'Issues = "https://example.invalid/sample/issues"\n\n'
+        '[tool.uv.workspace]\nmembers = ["packages/*"]\n',
+        encoding="utf-8",
+    )
+    core = tmp_path / "packages/core/pyproject.toml"
+    core.write_text(_member_text_without_metadata(), encoding="utf-8")
+    before = file_bytes(root_manifest)
+    written = {path.relative_to(tmp_path).as_posix() for path in render_release_pins.render(tmp_path)}
+    assert written == {"packages/core/pyproject.toml"}
+    assert file_bytes(root_manifest) == before
+    root_text = read_file_text(root_manifest)
+    assert "# keep this root comment" in root_text
+    assert (
+        'classifiers = ["Development Status :: 4 - Beta", "Programming Language :: Python :: 3.12"]'
+        in root_text
+    )
+    assert render_release_pins.check(tmp_path) == []
+
+
+def test_walker_ignores_metadata_spellings_inside_strings_and_arrays(tmp_path: Path) -> None:
+    """Kills mutant: a line walker treating brackets or headers inside strings/arrays as real."""
+    _write_tree(tmp_path, pin=">=0.6.0", security_line="0.6")
+    member = tmp_path / "packages/core/pyproject.toml"
+    member.write_text(
+        '[project]\nname = "sample-core"\nversion = "0.6.0"\n'
+        'description = """\n[project.urls]\nclassifiers = ["Fake"]\n]\n"""\n'
+        'keywords = [\n    "[project]",\n    "]# not a comment",\n]\n'
+        'dependencies = ["sample-extract>=0.6.0"]\n',
+        encoding="utf-8",
+    )
+    root_project = _project(tmp_path / "pyproject.toml")
+    render_release_pins.render(tmp_path)
+    text = read_file_text(member)
+    rendered = _project(member)
+    _assert_matches_root(member, root_project)
+    assert rendered["description"] == '[project.urls]\nclassifiers = ["Fake"]\n]\n'
+    assert rendered["keywords"] == ["[project]", "]# not a comment"]
+    assert "\n[project.urls]\nHomepage =" in text
+    assert render_release_pins.check(tmp_path) == []
+
+
 def test_check_prints_the_drift_verdict_and_a_crash_never_prints_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """A crash and drift both exit 1: only the verdict string separates them."""
     _write_tree(tmp_path, pin=">=0.5.0", security_line="0.5")
-    monkeypatch.setattr(render_release_pins, "_REPO_ROOT", tmp_path)
-    assert render_release_pins.main(["--check"]) == 1
+    assert render_release_pins.main(["--check"], root=tmp_path) == 1
     drift = capsys.readouterr().out
     assert render_release_pins.DRIFT_VERDICT in drift
     assert "packages/core/pyproject.toml" in drift
     render_release_pins.render(tmp_path)
     capsys.readouterr()
-    assert render_release_pins.main(["--check"]) == 0
+    assert render_release_pins.main(["--check"], root=tmp_path) == 0
     assert render_release_pins.DRIFT_VERDICT not in capsys.readouterr().out
     _write_tree(tmp_path, pin="~=0.5.0", security_line="0.6")
     capsys.readouterr()
     with pytest.raises(ValueError, match="not a >=/== pin"):
-        render_release_pins.main(["--check"])
+        render_release_pins.main(["--check"], root=tmp_path)
     assert render_release_pins.DRIFT_VERDICT not in capsys.readouterr().out
 
 

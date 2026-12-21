@@ -12,13 +12,14 @@ from scripts import action_snapshots as snapshots
 from scripts import buildkit_pin
 from scripts import pin_grammar as grammar
 from scripts import upstream_pins as upstream
-from utils.paths import REPO_ROOT
+from scripts.toml_document import KeyPath, TextEdit, TomlInlineTable, TomlString, apply_edits, lex_document
+from utils.paths import REPO_ROOT, file_bytes, write_bytes
+from utils.text_lines import split_line_records
 
 ROOT = REPO_ROOT
 REGISTRY_PATH = ROOT / ".github" / "versions.toml"
 SNAPSHOT_SUBDIR = snapshots.SNAPSHOT_SUBDIR
-SHA = grammar.SHA
-USES = grammar.USES
+is_commit_sha = grammar.is_commit_sha
 
 # Positional aliases keep the registry data out of a class the metrics budget seals at zero.
 Pin = tuple[str, str]
@@ -57,7 +58,7 @@ def load_registry() -> dict[str, Pin]:
         if not isinstance(name, str) or not isinstance(value, dict):
             raise ValueError(f"{REGISTRY_PATH}: malformed entry for {name!r}")
         version, sha = value.get("version"), value.get("sha")
-        if not isinstance(version, str) or not isinstance(sha, str) or not SHA.fullmatch(sha):
+        if not isinstance(version, str) or not isinstance(sha, str) or not grammar.is_commit_sha(sha):
             raise ValueError(f"{REGISTRY_PATH}: malformed version or sha for {name}")
         result[name] = (version, sha)
     return result
@@ -69,16 +70,24 @@ def discover_sources() -> list[Path]:
     return sorted({*workflows, *actions})
 
 
+def _uses_site(line: str) -> tuple[str, str, str, str | None] | None:
+    """Parse one guarded `uses:` site into (name, sha, ref, comment), or None."""
+    parsed = grammar.parse_uses_line(line)
+    if parsed is None:
+        return None
+    name, separator, sha = parsed.ref.partition("@")
+    if not separator or not name or name.startswith("./"):
+        return None
+    return name, sha, parsed.ref, parsed.comment
+
+
 def extract_pins(source: Path) -> list[PinSite]:
     pins: list[PinSite] = []
     for line_no, line in enumerate(source.read_text(encoding="utf-8").splitlines(), 1):
-        match = USES.search(line)
-        if match is None:
+        site = _uses_site(line)
+        if site is None:
             continue
-        ref, comment = match.groups()
-        name, separator, sha = ref.partition("@")
-        if not separator or not name or name.startswith("./"):
-            continue
+        name, sha, _ref, comment = site
         pins.append(
             (
                 str(source.relative_to(ROOT)),
@@ -166,7 +175,7 @@ def verify_pins() -> list[str]:
                 continue
             used.add(dependency)
             expected_version, expected_sha = pin
-            if not SHA.fullmatch(site_sha):
+            if not grammar.is_commit_sha(site_sha):
                 errors.append(f"{where}: {dependency} pin {site_sha!r} is not a commit SHA")
             elif site_sha != expected_sha:
                 errors.append(f"{where}: {dependency} pins {site_sha}, registry says {expected_sha}")
@@ -186,7 +195,7 @@ def pinned_sites() -> list[tuple[str, str]]:
         (name, sha)
         for source in discover_sources()
         for _file, _line, name, sha, _version in extract_pins(source)
-        if SHA.fullmatch(sha or "")
+        if grammar.is_commit_sha(sha or "")
     ]
 
 
@@ -352,48 +361,58 @@ def refresh_registry() -> list[str]:
     return errors
 
 
+def _registry_edits(text: str, changes: dict[str, tuple[str, str, str, str]], label: str) -> list[TextEdit]:
+    """Replace only the typed version/sha literals of changed registry entries."""
+    document = lex_document(text, label)
+    edits: list[TextEdit] = []
+    for name, (_old_v, _old_sha, new_v, new_sha) in changes.items():
+        kvs = document.find(KeyPath(("actions", name)))
+        if not kvs:
+            raise ValueError(f"{label}: [actions] inline entry {name!r} is missing")
+        table = kvs[0].value
+        entries = table.entries if isinstance(table, TomlInlineTable) else ()
+        fields = {entry.path.segments[0]: entry for entry in entries if len(entry.path.segments) == 1}
+        for field, value in (("version", new_v), ("sha", new_sha)):
+            entry_value = fields[field].value
+            if isinstance(entry_value, TomlString):
+                edits.append(TextEdit(entry_value.span, f'"{value}"'))
+    return edits
+
+
 def _rewrite_registry(changes: dict[str, tuple[str, str, str, str]]) -> None:
-    lines = REGISTRY_PATH.read_text(encoding="utf-8").splitlines(keepends=True)
-    for name, (old_v, old_sha, new_v, new_sha) in changes.items():
-        for number, line in enumerate(lines):
-            if line.lstrip().startswith(f'"{name}"'):
-                lines[number] = line.replace(f'version = "{old_v}"', f'version = "{new_v}"', 1).replace(
-                    f'sha = "{old_sha}"', f'sha = "{new_sha}"', 1
-                )
-                break
-    REGISTRY_PATH.write_text("".join(lines), encoding="utf-8")
+    text = file_bytes(REGISTRY_PATH).decode("utf-8")
+    label = REGISTRY_PATH.name
+    edits = _registry_edits(text, changes, label)
+    write_bytes(REGISTRY_PATH, apply_edits(text, edits, label).encode("utf-8"))
 
 
 def _rewrite_sites(changes: dict[str, tuple[str, str, str, str]]) -> None:
     by_dependency = {name: (new_v, new_sha) for name, (_v, _s, new_v, new_sha) in changes.items()}
     for source in discover_sources():
-        lines = source.read_text(encoding="utf-8").splitlines(keepends=True)
+        records = split_line_records(file_bytes(source).decode("utf-8"))
         updated = False
-        for number, line in enumerate(lines):
-            match = USES.search(line)
-            if match is None:
-                continue
-            ref, comment = match.groups()
-            name, separator, _ = ref.partition("@")
-            if not separator or name.startswith("./"):
-                continue
-            try:
-                dependency = dependency_name(name)
-            except ValueError:
-                continue
-            if dependency not in by_dependency:
-                continue
-            new_v, new_sha = by_dependency[dependency]
-            revised = line.replace(ref, f"{name}@{new_sha}", 1)
-            revised = (
-                revised.replace(comment, f"v{new_v}", 1)
-                if comment
-                else revised.rstrip("\r\n") + f" # v{new_v}\n"
-            )
-            lines[number] = revised
-            updated = True
+        lines: list[str] = []
+        for record in records:
+            line = record.content
+            ending = record.ending.text if record.ending is not None else ""
+            site = _uses_site(line)
+            if site is not None:
+                name, _sha, ref, comment = site
+                try:
+                    dependency = dependency_name(name)
+                except ValueError:
+                    dependency = ""
+                if dependency in by_dependency:
+                    new_v, new_sha = by_dependency[dependency]
+                    line = line.replace(ref, f"{name}@{new_sha}", 1)
+                    if comment is not None:
+                        line = line.replace(comment, f"v{new_v}", 1)
+                    else:
+                        line = f"{line} # v{new_v}"
+                    updated = True
+            lines.append(line + ending)
         if updated:
-            source.write_text("".join(lines), encoding="utf-8")
+            write_bytes(source, "".join(lines).encode("utf-8"))
 
 
 def _vendor_snapshots() -> list[str]:
@@ -423,7 +442,7 @@ def bump(
         if newest <= current:
             continue
         commit = peel(name, latest)
-        if commit is None or not SHA.fullmatch(commit):
+        if commit is None or not grammar.is_commit_sha(commit):
             errors.append(f"{name}: cannot peel v{latest} to a commit")
             continue
         changes[name] = (version, sha, latest, commit)

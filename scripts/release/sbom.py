@@ -1,6 +1,6 @@
-"""Build and attach the dependency SBOM to the release.
+"""Build and attach the whole-workspace dependency SBOM to the release.
 
-This replaces the `sbom` job from release.yml.
+The frozen workspace lock is exported and attached as workspace-sbom.cdx.json.
 """
 
 from __future__ import annotations
@@ -57,13 +57,12 @@ def _generate_sbom(lock_txt: Path, sbom_path: Path) -> None:
 
 def main() -> int:
     tag, gh_token = _release_credentials()
+    sbom_path = Path("workspace-sbom.cdx.json")
+    with tempfile.TemporaryDirectory(prefix="crawlutron-sbom-") as scratch:
+        lock_txt = Path(scratch) / "workspace-lock.txt"
+        _export_lock(lock_txt)
+        _generate_sbom(lock_txt, sbom_path)
 
-    with tempfile.NamedTemporaryFile(mode="w", suffix="-lock.txt", delete=False) as f:
-        lock_txt = Path(f.name)
-    sbom_path = Path("sbom.cdx.json")
-
-    _export_lock(lock_txt)
-    _generate_sbom(lock_txt, sbom_path)
     _gh_release_upload(tag, gh_token, [str(sbom_path)], "SBOM upload failed")
 
     print(f"SBOM attached to release tag: {tag}")
