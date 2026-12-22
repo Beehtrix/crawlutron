@@ -7,11 +7,11 @@ from __future__ import annotations
 
 import ast
 import pathlib
-import re
 
 from tests._walk_primitives import import_roots, member_src_roots
 from tests.chokepoint_paths import APP_ROOT, REPO_ROOT, TESTS_DIR, relative_posix
 from tests.chokepoint_walks import assignment_targets, canonical_tree, from_imports, trees_under
+from tests.invariants._declared_surface_keys import DECLARED_SURFACE_KEYS
 from tests.invariants._public_surface_helpers import _owned_public_symbols
 from tests.invariants._shared import _declared_public_symbols
 from tests.invariants._surface_ratchet import (
@@ -31,10 +31,6 @@ _PUBLIC_SURFACE_PROPERTY = Property(
     fingerprints=("public_surface",),
     reason="A property owner declares one public surface and cannot add another entry point.",
 )
-
-# Dynamic-pattern re.* calls: a non-literal first arg is a pattern built from attacker-influenced text (the
-# ReDoS shape). `re.search(LITERAL, text)` is safe -- only a dynamic PATTERN is the hazard.
-_RE_DYNAMIC_METHODS = frozenset({"compile", "search", "match", "fullmatch", "sub", "findall", "split"})
 
 
 def _entry_point_symbols(tree: ast.Module) -> set[str]:
@@ -136,6 +132,70 @@ def test_property_owner_public_surface_budgets_are_tight():
     assert not stale, "property owner budgets are stale; lower them to: " + ", ".join(stale)
 
 
+# DECLARED_SURFACE_RATCHET is counts-only: new surfaces go to
+# OWNER_PUBLIC_SURFACE_RATCHET; its key set is frozen in a literal file.
+def _declared_key_offenders(actual: frozenset[str], expected: frozenset[str]) -> list[str]:
+    offenders: list[str] = []
+    added = sorted(actual - expected)
+    removed = sorted(expected - actual)
+    if added:
+        offenders.append(f"added: {added}")
+    if removed:
+        offenders.append(f"removed: {removed}")
+    return offenders
+
+
+def _declared_count_offenders(
+    table: dict[str, tuple[int, int]], measured: dict[str, tuple[int, int]]
+) -> list[str]:
+    offenders: list[str] = []
+    for relative, (surface_budget, entry_budget) in table.items():
+        surface_count, entry_count = measured[relative]
+        if surface_count > surface_budget:
+            offenders.append(
+                f"{relative}: surface {surface_count} exceeds pinned {surface_budget}; "
+                "counts-only rows move down only"
+            )
+        if entry_count > entry_budget:
+            offenders.append(
+                f"{relative}: entry points {entry_count} exceeds pinned {entry_budget}; "
+                "counts-only rows move down only"
+            )
+    return offenders
+
+
+def test_declared_surface_ratchet_key_set_is_pinned():
+    """The counts-only ratchet admits no new keys; new surfaces go to OWNER_PUBLIC_SURFACE_RATCHET."""
+    offenders = _declared_key_offenders(frozenset(_DECLARED_SURFACE_RATCHET), DECLARED_SURFACE_KEYS)
+    assert not offenders, "DECLARED_SURFACE_RATCHET key set drifted: " + "; ".join(offenders)
+
+
+def test_declared_surface_ratchet_counts_move_down_only():
+    """Counts-only rows may only shrink in the same commit that earns the move."""
+    measured = {
+        relative: _owner_surface_counts(canonical_tree(REPO_ROOT / relative))
+        for relative in _DECLARED_SURFACE_RATCHET
+    }
+    offenders = _declared_count_offenders(dict(_DECLARED_SURFACE_RATCHET), measured)
+    assert not offenders, "; ".join(offenders)
+
+
+def test_declared_surface_freeze_helpers_bite():
+    """Gain, lost, equal and count-over shapes must each reach their own verdict."""
+    expected = frozenset({"a.py", "b.py"})
+    assert _declared_key_offenders(expected, expected) == []
+    assert _declared_key_offenders(expected | {"c.py"}, expected) == ["added: ['c.py']"]
+    assert _declared_key_offenders(frozenset({"a.py"}), expected) == ["removed: ['b.py']"]
+    assert _declared_count_offenders({"a.py": (2, 2)}, {"a.py": (2, 2)}) == []
+    assert _declared_count_offenders({"a.py": (2, 2)}, {"a.py": (1, 2)}) == []
+    assert _declared_count_offenders({"a.py": (2, 2)}, {"a.py": (3, 2)}) == [
+        "a.py: surface 3 exceeds pinned 2; counts-only rows move down only"
+    ]
+    assert _declared_count_offenders({"a.py": (2, 2)}, {"a.py": (2, 3)}) == [
+        "a.py: entry points 3 exceeds pinned 2; counts-only rows move down only"
+    ]
+
+
 # --------------------------------------------------------------------------- crawlutron/models: one home per
 # declaration, and that home is the file's name
 
@@ -175,7 +235,12 @@ def _home_module(declared: str) -> str:
 
     Trailing ``Error`` is a convention, so ``BrowserPoolExhaustedError`` and
     ``browser_pool_exhausted.py`` are one declaration, stated once here."""
-    stem = re.sub(r"(?<!^)(?=[A-Z])", "_", declared).lower().removesuffix("_error")
+    chars: list[str] = []
+    for index, char in enumerate(declared):
+        if index and char.isupper():
+            chars.append("_")
+        chars.append(char.lower())
+    stem = "".join(chars).removesuffix("_error")
     return f"{stem}.py"
 
 

@@ -16,9 +16,15 @@ from tests._walk_primitives import read_file_text
 _MODELS_DIR = Path(quota_count.__file__).resolve().parent
 _QUOTA_SUFFIXES = ("_pages", "_concurrency")
 
-#: ``CrawlPolicyLimits.max_pages`` bounds a crawl policy, not a caller quota: it is a
-#: separate concept with its own ``NumericInt`` grammar and is not a ``QuotaCount``.
-_POLICY_CAP_DECLARATIONS = frozenset({("crawl_policy_limits.py", "max_pages")})
+#: ``CrawlPolicyLimits.max_pages`` and the explain response's echoed cap/page count
+#: are policy accounting, not caller quotas: they escape ``QuotaCount`` by name.
+_POLICY_CAP_DECLARATIONS = frozenset(
+    {
+        ("crawl_policy_limits.py", "max_pages"),
+        ("explain_run_response.py", "max_pages"),
+        ("explain_run_response.py", "total_pages"),
+    }
+)
 
 #: Live caller-quota fields the walk must see; an empty walk is a broken walk, not a clean tree.
 _REQUIRED_FIELDS = frozenset({"max_pages", "max_concurrency"})
@@ -36,8 +42,17 @@ def _quota_annotations(models_dir: Path) -> Iterator[tuple[str, int, str, ast.ex
 
 
 def _is_quota_count(annotation: ast.expr) -> bool:
-    """Whether an annotation is exactly the ``QuotaCount`` name, not a spelling of it."""
-    return isinstance(annotation, ast.Name) and annotation.id == "QuotaCount"
+    """Whether an annotation is ``QuotaCount``, directly or as an Annotated base."""
+    if isinstance(annotation, ast.Name):
+        return annotation.id == "QuotaCount"
+    if (
+        isinstance(annotation, ast.Subscript)
+        and isinstance(annotation.value, ast.Name)
+        and annotation.value.id == "Annotated"
+    ):
+        items = annotation.slice.elts if isinstance(annotation.slice, ast.Tuple) else [annotation.slice]
+        return bool(items) and _is_quota_count(items[0])
+    return False
 
 
 def quota_field_offenders(models_dir: Path = _MODELS_DIR) -> list[str]:
