@@ -708,6 +708,7 @@ graph LR
     service_error_rendering --> url_redaction
     service_errors --> models_json_value
     service_errors --> storage_spill_store
+    service_errors --> url_redaction
     service_explain_run --> models_admit_response
     service_explain_run --> models_crawl_status
     service_explain_run --> models_explain_run_request
@@ -720,6 +721,9 @@ graph LR
     service_explain_run --> vocabulary_taxonomy
     service_explain_run --> pydantic
     service_explain_run --> address_class
+    service_field_hints --> models_json_value
+    service_field_hints --> service_errors
+    service_field_hints --> pydantic
     service_job_batch --> admission_admission
     service_job_batch --> admission_admission_links
     service_job_batch --> admission_occupied
@@ -1874,7 +1878,7 @@ graph LR
     crawlutron_mcp_server --> models_json_value
     crawlutron_mcp_server --> runtime_logging_config
     crawlutron_mcp_server --> service_error_rendering
-    crawlutron_mcp_server --> service_errors
+    crawlutron_mcp_server --> service_field_hints
     crawlutron_mcp_server --> constants
     crawlutron_mcp_server --> handlers
     crawlutron_mcp_server --> protocol
@@ -2010,9 +2014,11 @@ graph LR
     api_exceptions --> runtime_logging_config
     api_exceptions --> service_error_rendering
     api_exceptions --> service_errors
+    api_exceptions --> service_field_hints
     api_exceptions --> storage_ids
     api_exceptions --> api_security_headers
     api_exceptions --> fastapi
+    api_exceptions --> pydantic
     api_exceptions --> starlette
     api_exempt_route_boot --> api_route_layer
     api_exempt_route_boot --> api_route_walk

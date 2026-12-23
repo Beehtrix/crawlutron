@@ -16,13 +16,22 @@ from crawlutron.models.json_value import JsonValue
 from crawlutron_mcp.handlers import DoorBinding, DoorKind
 from crawlutron_mcp.handlers import dispatch as tool_dispatch
 from crawlutron_mcp.registry import TOOLS_BY_NAME
-from crawlutron_mcp.server import handle_mcp_request
 from tests._app_factory import serve_fresh_app
 from tests._explain_fixtures import ADMITTED_URL, install_robots_loader, page_record, seed_job
-from tests.mcp._tool_calls import META, PROTOCOL
+from tests.mcp._tool_calls import handle_mcp_call
 
 if TYPE_CHECKING:
     from crawlutron.service.caller_auth import CallerQuotaAdmission
+
+
+def _mcp_door_kwargs(app) -> dict[str, object]:
+    """The shared door kwargs every MCP call passes through."""
+    return {
+        "settings": app.state.crawler_settings,
+        "shutdown_event": None,
+        "job_store": app.state.job_store,
+        "result_store": getattr(app.state, "result_store", None),
+    }
 
 
 async def _dispatch(app, name: str, payload, **door):
@@ -40,30 +49,7 @@ async def _dispatch(app, name: str, payload, **door):
 
 async def _raw_mcp_call(app, name: str, arguments: dict[str, JsonValue]):
     """One raw JSON-RPC tools/call through the public MCP request door."""
-    body: dict[str, JsonValue] = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {"name": name, "arguments": arguments, "_meta": META},
-    }
-    settings = app.state.crawler_settings
-    job_store = app.state.job_store
-    result_store = getattr(app.state, "result_store", None)
-    status, payload = await handle_mcp_request(
-        body,
-        protocol_version_header=PROTOCOL,
-        method_header="tools/call",
-        name_header=name,
-        settings=settings,
-        shutdown_event=None,
-        job_store=job_store,
-        result_store=result_store,
-    )
-    assert status == 200
-    assert isinstance(payload, dict)
-    result = payload["result"]
-    assert isinstance(result, dict)
-    return result
+    return await handle_mcp_call(name, arguments, **_mcp_door_kwargs(app))
 
 
 async def test_tool_registry_anchors_the_rest_routes():
@@ -291,15 +277,26 @@ async def test_explain_url_page_bounds_match_rest_exactly(field, value, accepted
 def _assert_both_doors_refused(rest, result, error_text: str) -> None:
     assert rest.status_code == 422, rest.text
     assert rest.json()["code"] == "validation_error"
+    assert rest.json()["message"] == "Request validation failed"
+    assert set(result) == {"_meta", "resultType", "content", "isError"}, result
+    assert result["resultType"] == "complete"
     assert result["isError"] is True
     assert result["content"] == [{"type": "text", "text": error_text}]
-    assert "structuredContent" not in result
 
 
 _SCOPE_ERROR_TEXT = {
-    "": "scope: Value error, scope must not be empty: omit it for an unscoped forecast",
-    "not://bad": "scope: Value error, scope must be an absolute http(s) URL: unsupported_scheme",
-    "ftp://example.com/": ("scope: Value error, scope must be an absolute http(s) URL: unsupported_scheme"),
+    "": (
+        "Request validation failed: at 'scope': "
+        "Value error, scope must not be empty: omit it for an unscoped forecast"
+    ),
+    "not://bad": (
+        "Request validation failed: at 'scope': Value error, "
+        "scope must be an absolute http(s) URL: unsupported_scheme"
+    ),
+    "ftp://example.com/": (
+        "Request validation failed: at 'scope': Value error, "
+        "scope must be an absolute http(s) URL: unsupported_scheme"
+    ),
 }
 
 
@@ -362,20 +359,24 @@ async def test_explain_run_bounds_valid_mcp_rest_parity(limit, offset):
 @pytest.mark.parametrize(
     ("limit", "offset", "error_text"),
     [
-        (0, 0, "limit: Input should be greater than or equal to 1"),
-        (101, 0, "limit: Input should be less than or equal to 100"),
+        (0, 0, "Request validation failed: at 'limit': Input should be greater than or equal to 1"),
+        (101, 0, "Request validation failed: at 'limit': Input should be less than or equal to 100"),
         (
             0,
             -1,
-            "limit: Input should be greater than or equal to 1; "
-            "offset: Input should be greater than or equal to 0",
+            "Request validation failed: at 'limit': Input should be greater than or equal to 1; "
+            "at 'offset': Input should be greater than or equal to 0",
         ),
-        (True, 0, "limit: Value error, must be a number, not a boolean, got True"),
+        (
+            True,
+            0,
+            "Request validation failed: at 'limit': Value error, must be a number, not a boolean, got True",
+        ),
         (
             0,
             True,
-            "limit: Input should be greater than or equal to 1; "
-            "offset: Value error, must be a number, not a boolean, got True",
+            "Request validation failed: at 'limit': Input should be greater than or equal to 1; "
+            "at 'offset': Value error, must be a number, not a boolean, got True",
         ),
     ],
     ids=["limit-zero", "limit-over", "offset-negative", "limit-bool", "offset-bool"],

@@ -5,20 +5,24 @@ Extracted from ``crawlutron/main.py`` so the FastAPI app factory stays thin.
 
 from __future__ import annotations
 
+import inspect
 import logging
+import types
 from contextvars import ContextVar
-from typing import cast
+from typing import Annotated, cast, get_args, get_origin, get_type_hints
 
 from fastapi import HTTPException, Request
 from fastapi.exceptions import RequestValidationError
+from fastapi.params import Depends
 from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
+from pydantic import BaseModel, ValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from crawlutron.models.error_response import ErrorEnvelope
 from crawlutron.models.json_value import JsonValue
 from crawlutron.runtime.logging_config import TRACEBACK, redact_traceback
 from crawlutron.service.error_rendering import (
-    ErrorDoor,
     error_envelope,
     redact_urls_in_text,
     render_error,
@@ -27,8 +31,10 @@ from crawlutron.service.errors import (
     BROWSER_POOL_MESSAGE,
     BrowserPoolUnavailable,
     DomainError,
+    ErrorDoor,
     validation_refusal,
 )
+from crawlutron.service.field_hints import LocRoot, validation_refusal_for
 from crawlutron.storage.ids import new_request_id
 from crawlutron_rest.api.security_headers import SECURITY_HEADERS
 
@@ -94,18 +100,58 @@ def browser_pool_unavailable(message: str | None = None) -> BrowserPoolUnavailab
     return BrowserPoolUnavailable(message)
 
 
+def _annotation_and_metadata(annotation: object) -> tuple[object, tuple[object, ...]]:
+    """Unwrap nested ``Annotated`` aliases into the base annotation plus its metadata."""
+    metadata: list[object] = []
+    current = annotation
+    while get_origin(current) is Annotated:
+        args = get_args(current)
+        current = args[0]
+        metadata.extend(args[1:])
+    return current, tuple(metadata)
+
+
+def _body_model(request: Request) -> type[BaseModel] | None:
+    """The endpoint's single ``BaseModel``-annotated body parameter, or None."""
+    route = request.scope.get("route")
+    if not isinstance(route, APIRoute):
+        return None
+    signature = inspect.signature(route.endpoint)
+    annotations = {
+        name: parameter.annotation
+        for name, parameter in signature.parameters.items()
+        if parameter.annotation is not inspect.Parameter.empty
+    }
+    holder = types.SimpleNamespace(
+        __annotations__=annotations,
+        __globals__=getattr(route.endpoint, "__globals__", {}),
+    )
+    hints = get_type_hints(holder, include_extras=True)
+    candidates: list[type[BaseModel]] = []
+    for name, parameter in signature.parameters.items():
+        annotation = hints.get(name)
+        if annotation is None or isinstance(parameter.default, Depends):
+            continue
+        base, metadata = _annotation_and_metadata(annotation)
+        if not (isinstance(base, type) and issubclass(base, BaseModel)):
+            continue
+        if any(isinstance(item, Depends) for item in metadata):
+            continue
+        candidates.append(base)
+    return candidates[0] if len(candidates) == 1 else None
+
+
 async def validation_exception_handler(request: Request, exc: Exception) -> JSONResponse:
     """Standardize on the ``ErrorResponse`` shape and strip pydantic internals.
 
-    Typed ``Exception`` for Starlette's contravariant handler contract; the isinstance
-    check routes non-pydantic exceptions to the generic envelope, never the attribute access.
+    Extra-field errors carry the nearest accepted field spelling as ``hint``; every other
+    error is unchanged. One shared core owner builds the entries and the canonical message.
     """
     if not isinstance(exc, RequestValidationError):
         return _internal_error_response()
-    sanitized: list[JsonValue] = [
-        cast(dict[str, JsonValue], {"loc": err.get("loc"), "msg": err.get("msg")}) for err in exc.errors()
-    ]
-    rendered = render_error(validation_refusal(exc, errors=sanitized), ErrorDoor.REST)
+    model = _body_model(request)
+    refusal = validation_refusal_for(cast(ValidationError, exc), model, root=LocRoot.BODY)
+    rendered = render_error(refusal, ErrorDoor.REST)
     return JSONResponse(status_code=rendered.status, content=rendered.envelope)
 
 
