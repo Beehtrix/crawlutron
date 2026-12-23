@@ -8,11 +8,10 @@ import pathlib
 from tests._door_imports import (
     TESTS_DIR_PATHS,
     TESTS_PROOF_PATH,
-    door_tree_scope,
     governed_import_offenders,
     surface_import_offenders,
 )
-from tests.rules import Registry, Rule
+from tests.rules import Registry, Rule, RuleScope
 
 #: The one door every engine-result builder imports through.
 _RESULT_DOOR = "tests._result_builders"
@@ -71,7 +70,7 @@ RESULT_BUILDERS_IMPORT_ONLY_THROUGH_THE_DOOR = Rule(
         "importing from elsewhere is the harness-sprawl defect the chokepoint "
         "exists to make obvious"
     ),
-    scope=door_tree_scope,
+    scope=RuleScope(paths=TESTS_DIR_PATHS),
     surface=TESTS_DIR_PATHS,
     bite=lambda: (
         # A moved-away sibling module is still a second home.
@@ -99,7 +98,7 @@ DOOR_SURFACE_IS_EXACTLY_THE_ONE_BUILDER = Rule(
         "surface; the door owns one EngineCrawlResult builder, so a new public "
         "constructor on the door is forbidden -- shape the call at the site"
     ),
-    scope=door_tree_scope,
+    scope=RuleScope(paths=TESTS_DIR_PATHS),
     surface=TESTS_DIR_PATHS,
     bite=lambda: (
         # A deleted thin profile, back as an import.

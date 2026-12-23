@@ -7,7 +7,6 @@ import pathlib
 
 from tests.chokepoint_walks import (
     app_python_files,
-    app_trees,
     callable_defs,
     functions,
     nodes_of,
@@ -18,7 +17,7 @@ from tests.chokepoint_walks import (
     try_blocks,
 )
 from tests.invariants._shared import function_defs
-from tests.rules import Bites, Registry, Rule
+from tests.rules import Bites, Registry, Rule, RuleScope
 
 _URL_FRONTIER_SURFACE_PATHS = app_python_files(exclude=frozenset({"normalized_url.py"}))
 
@@ -311,8 +310,7 @@ NORMALIZE_OR_NONE_IS_NOT_REINLINED = Rule(
         "re-derives the discard policy at one egress door; admit_or_none is the "
         "one wrapper every door must share"
     ),
-    # The chokepoint's own definition is the sanctioned site.
-    scope=lambda *, exclude: app_trees(exclude=frozenset({"normalized_url.py"})),
+    scope=RuleScope(paths=_URL_FRONTIER_SURFACE_PATHS),
     surface=_URL_FRONTIER_SURFACE_PATHS,
     bite=lambda: Bites(
         "def f(u, p):\n"

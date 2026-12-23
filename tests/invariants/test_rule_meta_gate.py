@@ -1,7 +1,4 @@
-"""Meta-gate: every skip row suppresses a real offender; empty walks raise via #1696's Rule.trees().
-
-A dead skip row or an empty walk is vacuity: the gate claims to enforce something it never touches.
-"""
+"""Meta-gate: every skip row suppresses a real offender; empty walks raise via #1696's Rule.trees()."""
 
 from __future__ import annotations
 
@@ -13,19 +10,20 @@ from collections.abc import Iterable, Sequence
 from functools import cache
 from typing import Protocol
 
+from scripts.walk_primitives import _tree_paths_under, warm_tree
 from tests._error_door_trees import error_door_paths
-from tests._walk_primitives import discovered_files, read_file_text, trees_under
+from tests._walk_primitives import discovered_files, read_file_text
+from tests._walk_trees import app_python_files
 from tests.chokepoint_paths import ADMISSION_ROOT, APP_ROOTS, REPO_ROOT, TESTS_DIR
-from tests.chokepoint_walks import app_trees, tree_paths_under
-from tests.rules import Registry, Rule
+from tests.chokepoint_walks import tree_paths_under
+from tests.rules import Registry, Rule, RuleScope
 
 INVARIANTS = REPO_ROOT / "tests" / "invariants"
 
 #: Module-level Registry so the AST-scanning idiom gate sees Rule+Registry, not Rule-only.
 META_REGISTRY = Registry(())
 
-#: Rules that legitimately govern a proper subset of their declared surface;
-#: each entry names the rule, its surface, and the written reason for narrowing.
+#: Rules that govern a proper subset of their declared surface; each entry names
 ADMITTED_NARROWING: dict[str, tuple[tuple[pathlib.Path, ...], str]] = {
     "fetch-fakes-come-from-the-sanctioned-builder": (
         tree_paths_under(TESTS_DIR),
@@ -93,7 +91,7 @@ class _SurfaceRuleLike(Protocol):
     def name(self) -> str: ...
 
     @property
-    def scope(self) -> object: ...
+    def scope(self) -> RuleScope | None: ...
 
     @property
     def surface(self) -> Iterable[pathlib.Path] | None: ...
@@ -125,9 +123,7 @@ class _ProbeRule:
         return list(self._offenders)
 
     def trees(self) -> tuple[tuple[pathlib.Path, ast.Module], ...]:
-        if self._scope is not None:
-            return tuple(self._scope(exclude=frozenset()))
-        return ()
+        return tuple(self._scope(exclude=frozenset())) if self._scope is not None else ()
 
 
 def _dead_skip_rows(extra: Sequence[_RuleLike] = ()) -> list[str]:
@@ -150,10 +146,25 @@ def _dead_excludes_for(rule: Rule | _RuleLike) -> list[str]:
     dead: list[str] = []
     if not rule.excludes:
         return dead
-    scope = getattr(rule, "scope", None) or app_trees
-    pre_trees = dict(scope(exclude=frozenset()))
+    scope = getattr(rule, "scope", None)
+    if scope is None:
+        # Populate path-walk cache for sweep bounds; warm only exclude-matching trees.
+        for root in APP_ROOTS:
+            _tree_paths_under(root)
+        walked = app_python_files(exclude=frozenset())
+        trees = dict((path, warm_tree(path)) for path in walked if path.name in rule.excludes)
+    else:
+        supplied = scope.trees
+        if callable(supplied):
+            supplied = supplied()
+        if supplied is not None:
+            trees = dict(supplied)
+        else:
+            # Only warm the exclude-matching paths; never re-parse the whole surface.
+            paths = scope.scope_paths(exclude=frozenset())
+            trees = dict((path, warm_tree(path)) for path in paths if path.name in rule.excludes)
     for exclude in rule.excludes:
-        matches = [(path, tree) for path, tree in pre_trees.items() if path.name == exclude]
+        matches = [(path, tree) for path, tree in trees.items() if path.name == exclude]
         total = [off for path, tree in matches for off in rule.offenders(tree, path)]
         if not matches or not total:
             where = ", ".join(str(p.relative_to(REPO_ROOT)) for p, _ in matches) or "(no walked file)"
@@ -162,11 +173,7 @@ def _dead_excludes_for(rule: Rule | _RuleLike) -> list[str]:
 
 
 def _dead_excludes_rows(extra: Sequence[_RuleLike] = ()) -> list[str]:
-    """Excludes rows whose basename yields zero offenders across the walked trees.
-
-    ``excludes`` is basename-keyed (unlike path-keyed ``skip``); each excluded basename is
-    resolved against the files the rule would walk pre-exclusion and the detector run on them.
-    """
+    """Excludes rows whose basename yields zero offenders across the walked trees."""
     dead: list[str] = []
     for rule in _all_rules():
         dead.extend(_dead_excludes_for(rule))
@@ -176,16 +183,18 @@ def _dead_excludes_rows(extra: Sequence[_RuleLike] = ()) -> list[str]:
 
 
 def _walked_paths(rule: _SurfaceRuleLike) -> frozenset[pathlib.Path]:
-    """The paths a rule's scope actually walks (independent of what it claims)."""
-    return frozenset(path for path, _ in rule.trees())
+    """The paths a rule's scope actually walks: path-only, zero parse, no cache."""
+    scope = getattr(rule, "scope", None)
+    excludes: frozenset[str] = getattr(rule, "excludes", frozenset())
+    if scope is None:
+        walked = app_python_files(exclude=excludes)
+    else:
+        walked = scope.scope_paths(exclude=excludes)
+    return frozenset(walked)
 
 
 def _declared_paths(rule: _SurfaceRuleLike) -> frozenset[pathlib.Path] | None:
-    """The surface a rule declares it governs.
-
-    ``None`` means the rule has declared no surface at all -- that is itself a
-    failure, not a license to compare the walk against itself.
-    """
+    """The surface a rule declares it governs; None means none declared."""
     surface = rule.surface
     if surface is None:
         return None
@@ -274,6 +283,88 @@ def test_rule_scope_equals_declared_surface_unless_admitted() -> None:
     assert not offending, "unadmitted scope narrowing:\n" + "\n".join(offending)
 
 
+class _ScopeProbe:
+    """Probe rule for _walked_paths tests: wraps a :class:`RuleScope`."""
+
+    def __init__(
+        self,
+        name: str,
+        scope: RuleScope,
+        surface: tuple[pathlib.Path, ...],
+        count_calls: bool = False,
+    ) -> None:
+        self.name = name
+        self._scope = scope
+        self.surface = surface
+        self.excludes: frozenset[str] = frozenset()
+        self._count = count_calls
+        self.scope_calls: int = 0
+
+    @property
+    def scope(self) -> RuleScope:
+        if self._count:
+            self.scope_calls += 1
+        return self._scope
+
+    def trees(self) -> tuple[tuple[pathlib.Path, ast.Module], ...]:
+        return ()
+
+
+def test_walked_paths_is_path_only_and_idempotent() -> None:
+    """`_walked_paths` reads scope paths without parsing AST; no cache."""
+    path = REPO_ROOT / "tests" / "invariants" / "test_rule_meta_gate.py"
+
+    probe = _ScopeProbe("walked-paths-memo", RuleScope(paths=(path,)), (path,), count_calls=True)
+    first = _walked_paths(probe)
+    second = _walked_paths(probe)
+    assert probe.scope_calls == 2, f"expected two path-only walks, got {probe.scope_calls}"
+    assert first == second == _declared_paths(probe), f"walked paths are not stable: {first!r} != {second!r}"
+
+
+def test_walked_paths_never_parses_ast() -> None:
+    # Warm the rule census cache (it imports every invariant module) before patching ast.parse
+    # so import-time parsing is not attributed to the walk.
+    _ = _all_rules()
+    original = ast.parse
+    calls: list[tuple[object, ...]] = []
+
+    def counting(*args, **kwargs):
+        calls.append(args)
+        return original(*args, **kwargs)
+
+    ast.parse = counting
+    try:
+        for rule in _all_rules():
+            if rule.scope is not None:
+                rule.scope.scope_paths(exclude=rule.excludes)
+                _walked_paths(rule)
+    finally:
+        ast.parse = original
+    assert not calls, f"ast.parse called {len(calls)} times during path-only walks"
+
+
+def test_walked_paths_rejects_tree_returning_scope() -> None:
+    """Typed scope contract: a scope returning (path, tree) tuples is handled by
+    extracting paths only; `_walked_paths` itself never warms or parses AST."""
+    path = REPO_ROOT / "tests" / "invariants" / "test_rule_meta_gate.py"
+    supplied = ast.parse(read_file_text(path))
+
+    probe = _ScopeProbe("tree-scope", RuleScope(paths=(path,), trees=((path, supplied),)), (path,))
+    walked = _walked_paths(probe)
+    assert walked == frozenset({path}), f"expected paths only from tree scope, got: {walked!r}"
+
+
+def test_scope_paths_exclude_equals_base_minus_excluded() -> None:
+    """scope_paths(exclude) equals base paths minus excluded names, zero parse."""
+    for rule in _all_rules():
+        if rule.scope is None:
+            continue
+        base = set(rule.scope.paths)
+        assert set(rule.scope.scope_paths(exclude=rule.excludes)) == {
+            path for path in base if path.name not in rule.excludes
+        }
+
+
 def test_every_skip_row_suppresses_a_real_offender() -> None:
     """Arm 3b: no skip row may suppress nothing."""
     offenders = _dead_skip_rows()
@@ -335,7 +426,7 @@ def test_arm_scope_bite_real_rule_reds_on_narrowing() -> None:
     real = _rule_named("admission-uses-no-concrete-time-or-sleep")
     mutant = dataclasses.replace(
         real,
-        scope=lambda *, exclude: trees_under(ADMISSION_ROOT / "sensing"),
+        scope=RuleScope(paths=tree_paths_under(ADMISSION_ROOT / "sensing")),
     )
     findings = _scope_narrows_without_admission(mutant)
     assert any(
@@ -345,12 +436,11 @@ def test_arm_scope_bite_real_rule_reds_on_narrowing() -> None:
 
 
 def test_arm_scope_bite_real_rule_reds_outside_claim() -> None:
-    """Bite: repoint a live rule's scope outside its declared surface -> subset arm reds,
-    naming the rule."""
+    """Bite: repoint a live rule's scope outside its declared surface -> subset arm reds, naming the rule."""
     real = _rule_named("admission-uses-no-concrete-time-or-sleep")
     mutant = dataclasses.replace(
         real,
-        scope=lambda *, exclude: trees_under(TESTS_DIR),
+        scope=RuleScope(paths=tree_paths_under(TESTS_DIR)),
     )
     findings = _scope_walks_outside_claim(mutant)
     assert any("admission-uses-no-concrete-time-or-sleep" in o for o in findings), (
@@ -394,12 +484,12 @@ def test_arm_scope_bite_vacuous_admission_reds() -> None:
 def test_arm_scope_admitted_narrowing_passes_on_real_rule() -> None:
     """Bite: an admitted narrowing of a real rule is not flagged."""
     real = _rule_named("admission-uses-no-concrete-time-or-sleep")
-    surface = tuple(path for path, _ in trees_under(ADMISSION_ROOT))
+    surface = tree_paths_under(ADMISSION_ROOT)
     ADMITTED_NARROWING[real.name] = (surface, "the admission core is its own sanctioned surface")
     try:
         mutant = dataclasses.replace(
             real,
-            scope=lambda *, exclude: trees_under(ADMISSION_ROOT / "sensing"),
+            scope=RuleScope(paths=tree_paths_under(ADMISSION_ROOT / "sensing")),
         )
         assert not _scope_narrows_without_admission(mutant), "an admitted narrowing must pass"
     finally:

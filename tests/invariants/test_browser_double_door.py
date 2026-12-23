@@ -11,10 +11,9 @@ import pathlib
 from tests._door_imports import (
     TESTS_DIR_PATHS,
     TESTS_PROOF_PATH,
-    door_tree_scope,
     home_import_offenders,
 )
-from tests.rules import Registry, Rule
+from tests.rules import Registry, Rule, RuleScope
 
 _BROWSER_DOOR = "tests._browser_doubles"
 
@@ -43,7 +42,7 @@ BROWSER_DOUBLES_IMPORT_ONLY_THROUGH_THE_DOOR = Rule(
         "behind the door, so a direct implementation import is the sprawl #844 "
         "consolidated"
     ),
-    scope=door_tree_scope,
+    scope=RuleScope(paths=TESTS_DIR_PATHS),
     surface=TESTS_DIR_PATHS,
     # The door itself re-exports the implementations; its own body is not a caller.
     skip=frozenset({"tests/_browser_doubles.py"}),

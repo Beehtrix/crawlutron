@@ -16,13 +16,12 @@ from tests._walk_primitives import (
     parsed_source,
     python_bearing_roots,
     tree_paths_under,
-    trees_under,
 )
 from tests._walk_resolution import resolved_call_name, resolved_expr_name
 from tests.chokepoint_paths import REPO_ROOT, relative_posix
-from tests.chokepoint_walks import app_python_files, app_trees, call_nodes
+from tests.chokepoint_walks import app_python_files, call_nodes
 from tests.invariants._shared import assert_ratchet_within
-from tests.rules import Bites, Registry, Rule
+from tests.rules import Bites, Registry, Rule, RuleScope
 
 _SANCTIONED_APP = frozenset(
     {
@@ -58,11 +57,10 @@ _DIRECT_DIAL_SURFACE_PATHS = app_python_files() + tuple(
 )
 
 
-def _governed_trees(*, exclude: frozenset[str] = frozenset()) -> tuple[tuple[pathlib.Path, ast.Module], ...]:
-    """App trees plus the derived scripts root, through one shared walk."""
-    return app_trees(exclude=exclude) + tuple(
-        (path, tree) for root in _SCRIPT_ROOTS for path, tree in trees_under(root)
-    )
+def _governed_paths(*, exclude: frozenset[str] = frozenset()) -> RuleScope:
+    """Every app module path plus derived scripts root; path-only, no parse, exclude honoured."""
+    skip = frozenset(exclude)
+    return RuleScope(paths=tuple(path for path in _DIRECT_DIAL_SURFACE_PATHS if path.name not in skip))
 
 
 #: Raw public dials: socket construction/creation and the connect method.
@@ -156,7 +154,7 @@ def _direct_dial_offenders(tree, path) -> list[str]:
 DIRECT_DIAL = Rule(
     name="direct-dial-ratchet",
     find=_direct_dial_offenders,
-    scope=_governed_trees,
+    scope=_governed_paths(),
     surface=_DIRECT_DIAL_SURFACE_PATHS,
     bite=lambda: Bites("client = httpx.AsyncClient()\n", marker=_MARKER),
     summary="new outbound dial sites must be routed through the loopback proxy door",
@@ -450,3 +448,12 @@ def test_the_direct_egress_escape_detector_discriminates() -> None:
     ):
         call = _browser_driver_constructions(parsed_source(source))[0]
         assert _states_allow_direct_egress(call) is expected, source
+
+
+def test_governed_paths_honours_exclude() -> None:
+    """M6: _governed_paths honours exclude instead of discarding it."""
+    base = _governed_paths().paths
+    narrowed = _governed_paths(exclude=frozenset({"console.py"})).paths
+    assert any(path.name == "console.py" for path in base), "base governed paths must include console.py"
+    assert all(path.name != "console.py" for path in narrowed), "excluded path must not be governed"
+    assert set(narrowed) == {path for path in base if path.name != "console.py"}
