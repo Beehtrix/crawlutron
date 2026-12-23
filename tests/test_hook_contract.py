@@ -353,3 +353,44 @@ def _run_gate_entry_in_layout(repo: Path, layout: str) -> tuple[Path, subprocess
         timeout=30,
     )
     return service_root.resolve(), completed
+
+
+# Hook-registry facts the architecture-governance page pins (doc-truth slice):
+# finite line/token scans of .pre-commit-config.yaml (the live file).
+
+
+def _hook_commands() -> dict[str, str]:
+    """{hook id: the full entry for every declared hook.}"""
+    return _hook_commands_from_text(read_file_text(CONFIG_PATH))
+
+
+def test_hook_roster_contains_pin_verify_and_generated_docs_mechanism():
+    commands = _hook_commands()
+    hooks = _hook_blocks(read_file_text(CONFIG_PATH))
+    total = len(hooks)
+    fanout = sum(1 for _, hook in hooks if "gate_fanout" in str(hook.get("entry", "")))
+    assert total == 15, f"expected 15 declared hooks, found {total}"
+    assert fanout == 11, f"expected 11 gate_fanout hooks, found {fanout}"
+    assert total - fanout == 4, f"expected 4 direct hooks, found {total - fanout}"
+    _assert_roster_has_pin_verify_and_generated_docs(commands)
+
+
+def test_no_ghost_hook_in_roster():
+    commands = _hook_commands()
+    _assert_no_ghost_hook(commands, "ghost-hook")
+    _assert_no_ghost_hook(commands, "unknown-hook-999")
+    _assert_no_ghost_hook(commands, "jscpd-legacy")
+
+
+def test_ruff_scope_is_derived_scan_roots_not_a_hand_list():
+    """G2: ruff/ruff-format/vulture scan {{SCAN_ROOTS}}, never 'crawlutron tests scripts'."""
+    commands = _hook_commands()
+    _assert_ruff_scope_is_derived(commands)
+
+
+from tests.invariants._hook_roster_gate import (
+    _assert_no_ghost_hook,
+    _assert_roster_has_pin_verify_and_generated_docs,
+    _assert_ruff_scope_is_derived,
+    _hook_commands_from_text,
+)
