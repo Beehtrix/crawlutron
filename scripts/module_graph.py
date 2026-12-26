@@ -14,6 +14,7 @@ from collections import defaultdict
 from functools import cache
 
 from scripts.generated_document import checker
+from scripts.module_graph_cycles import cycles
 from scripts.site.entry import run_as_program
 from utils.paths import REPO_ROOT
 from utils.site_model import SiteRefusal
@@ -114,10 +115,8 @@ def _resolve(name: str, package_ok: bool = True) -> str | None:
 
 
 def _imports(tree: ast.AST) -> set[str]:
-    """Runtime import targets of one module tree.
-
-    Imports under ``if TYPE_CHECKING`` are excluded: a type-only import is not a
-    runtime dependency, and a cycle that exists only there is a phantom.
+    """Runtime import targets of one module tree. Imports under ``if TYPE_CHECKING``
+    are excluded (type-only imports are not runtime dependencies).
     """
     return _resolved(_runtime_imports(tree))
 
@@ -194,31 +193,6 @@ def build_graph() -> tuple[dict[str, set[str]], dict[str, set[str]]]:
         for target in targets:
             importers[target].add(name)
     return modules, importers
-
-
-def cycles(modules: dict[str, set[str]]) -> list[list[str]]:
-    """Every elementary cycle, via DFS colouring. Small graph, so exhaustive is fine."""
-    found: list[list[str]] = []
-    seen: set[tuple[str, ...]] = set()
-    stack: list[str] = []
-
-    def walk(node: str) -> None:
-        if node in stack:
-            cycle = stack[stack.index(node) :]
-            key = tuple(sorted(cycle))
-            if key not in seen:
-                seen.add(key)
-                found.append([*cycle, node])
-            return
-        stack.append(node)
-        for target in sorted(modules.get(node, ())):
-            walk(target)
-        stack.pop()
-
-    sys.setrecursionlimit(max(sys.getrecursionlimit(), len(modules) * 2))
-    for name in sorted(modules):
-        walk(name)
-    return found
 
 
 def report(modules: dict[str, set[str]], importers: dict[str, set[str]]) -> None:
