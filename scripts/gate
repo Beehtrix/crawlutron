@@ -1,0 +1,49 @@
+#!/usr/bin/env bash
+# The one gate entry point every hook in .pre-commit-config.yaml runs through; why: docs/gate-helper.md
+set -euo pipefail
+
+# A gate that runs nothing is a gate that confirms nothing (docs/gate-helper.md):
+# `exec "$@"` with no arguments is a no-op, so fail a zero-argument call loudly.
+if [ "$#" -eq 0 ]; then
+    echo "scripts/gate: no gate command supplied; a hook must name what to run" >&2
+    echo "scripts/gate: invoke as 'scripts/gate <command...>' (see .pre-commit-config.yaml)" >&2
+    exit 1
+fi
+
+# Dual layout, service-first then repo-root; iterate docker/*/ for a nested service
+# above this helper, then fall back to the immediate parent (#487 derive root from $0).
+self_dir=$(cd "$(dirname "$0")" && pwd -P)  # location, not the caller's CWD: git rev-parse --show-toplevel answers from the caller, so a gate invoked from outside any repository died with exit 128 before its command. This script lives in the service it gates, so the service root is its grandparent.
+service_root=""
+for image_dir in "$self_dir"/../docker/*/; do
+    [ -d "$image_dir" ] || continue
+    if [ -x "$image_dir/scripts/gate" ]; then
+        service_root=$(cd "$image_dir" && pwd -P)
+        break
+    fi
+done
+if [ -z "$service_root" ]; then
+    service_root=$(cd "$self_dir/.." && pwd -P)
+fi
+cd "$service_root"
+
+# Gate commands name the service's own pinned interpreter themselves, and this
+# hands them through; check it exists so a missing venv blames the right thing.
+if [ ! -x .venv/bin/python ]; then
+    echo "scripts/gate: no interpreter at $service_root/.venv/bin/python" >&2
+    echo "scripts/gate: these gates run against the pinned toolchain in pyproject.toml's dev extra" >&2
+    echo "scripts/gate: create the service venv before committing" >&2
+    exit 1
+fi
+
+# The importable tree sits under each member's src/ (uv src-layout); the
+# shared venv's .pth can be stale (PYTHONPATH wins). Prepend every member src root.
+for root in "$service_root"/packages/*/src/; do
+    [ -d "$root" ] || continue
+    export PYTHONPATH="${root%/}${PYTHONPATH:+:$PYTHONPATH}"
+done
+
+# The fan-out child is killed at this wall and this door owns the default;
+# a caller's value still wins. hardstand must not declare the key a second time.
+export GATE_FANOUT_WALL_SECONDS="${GATE_FANOUT_WALL_SECONDS:-420}"
+
+exec "$@"

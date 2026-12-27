@@ -1,0 +1,66 @@
+coverage:
+  status:
+    project:
+      default:
+        target: auto
+        threshold: 0.5%
+        informational: true
+    patch:
+      default:
+        target: 96.2%
+        informational: true
+
+# Components are path-based: the single combined coverage XML carries every
+# source file, so flag_regexes surfaces can never receive coverage here.
+# Package ids and globs are checked against the live uv members by config bites.
+component_management:
+  individual_components:
+    - component_id: battery
+      paths:
+        - packages/**/src/**
+    - component_id: real-pbkdf2
+      paths:
+        - packages/core/src/crawlutron/storage/**
+    - component_id: test-browser
+      paths:
+        - packages/core/src/crawlutron/transport/browser*.py
+    - component_id: crawlutron
+      paths:
+        - packages/core/src/crawlutron/**
+    - component_id: crawlutron_admit
+      paths:
+        - packages/crawlutron-admit/src/crawlutron_admit/**
+    - component_id: crawlutron_cli
+      paths:
+        - apps/cli/src/crawlutron_cli/**
+    - component_id: crawlutron_extract
+      paths:
+        - packages/extract/src/crawlutron_extract/**
+    - component_id: crawlutron_mcp
+      paths:
+        - packages/mcp/src/crawlutron_mcp/**
+    - component_id: crawlutron_mcp_app
+      paths:
+        - apps/mcp/src/crawlutron_mcp_app/**
+    - component_id: crawlutron_rest
+      paths:
+        - packages/rest/src/crawlutron_rest/**
+    - component_id: crawlutron_service
+      paths:
+        - apps/service/src/crawlutron_service/**
+    - component_id: safe_url
+      paths:
+        - packages/safe-url/src/safe_url/**
+    - component_id: crawlutron_sdk
+      paths:
+        - packages/sdk/src/crawlutron_sdk/**
+
+# Codecov reads carryforward only here, not inside component_management.
+flag_management:
+  default_rules:
+    carryforward: true
+
+# Nightly coverage must not join the primary report.
+flags:
+  nightly:
+    joined: false

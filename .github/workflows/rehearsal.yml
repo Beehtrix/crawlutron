@@ -1,0 +1,81 @@
+name: Rehearsal
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Released tag to rehearse (leave empty for this commit)
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rehearsal-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  released:
+    name: Resolve the packages this commit released
+    uses: $/.github/workflows/released.yml
+    with:
+      tag: ${{ inputs.tag }}
+    permissions:
+      contents: read
+
+  ci:
+    name: Run CI suite (read-only)
+    needs: [released]
+    if: ${{ needs.released.outputs.selected != '[]' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          # Full history is REQUIRED here: this job runs the battery, and the
+          # policy-schema gate in tests/test_policy_schema_invariant.py walks commit
+          # history and refuses a shallow clone rather than passing over nothing.
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+      - uses: $/.github/actions/prepare
+      - uses: $/.github/actions/run-tests
+
+  install-graph:
+    name: Verify package resolves from the published index
+    needs: [released]
+    if: ${{ needs.released.outputs.selected != '[]' }}
+    runs-on: ubuntu-24.04
+    # Same budget as the release twin: the bounded calls and sleeps declared in
+    # scripts/release/install_graph.py plus its reserve, pinned by that twin's row.
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        package: ${{ fromJSON(needs.released.outputs.selected) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          # Only the published-index probe runs here (no git read): one commit is
+          # enough, and the tags are irrelevant to it.
+          fetch-depth: 1
+          fetch-tags: false
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Install the released package and check its graph
+        env:
+          NAME: ${{ matrix.package.name }}
+          VERSION: ${{ matrix.package.version }}
+        run: python3 -m scripts.release.install_graph

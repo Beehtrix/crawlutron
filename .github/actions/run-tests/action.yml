@@ -1,0 +1,140 @@
+name: Run tests through the shared door
+description: >
+  One sanctioned pytest door: every test job runs the battery through this
+  action. No direct `run: pytest` lives outside this action.
+inputs:
+  marker:
+    description: "pytest marker expression; `all` selects every test (no deselection)"
+    required: false
+    default: "not (browser or slow or real_pbkdf2)"
+  browser:
+    description: "run under xvfb with browser env"
+    required: false
+    default: "false"
+  shard:
+    description: "battery shard number (1-based); empty runs the whole selection"
+    required: false
+    default: ""
+  splits:
+    description: "total battery shards, supplied by the matrix size"
+    required: false
+    default: ""
+  dist:
+    description: "xdist distribution mode override (empty keeps pytest.ini's default)"
+    required: false
+    default: ""
+  collect_out:
+    description: "write the selected node ids here before running (shard 1 only)"
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Validate browser input
+      if: ${{ inputs.browser != 'true' && inputs.browser != 'false' }}
+      shell: bash
+      run: |
+        echo "run-tests: refusing success: browser input must be 'true' or 'false'" >&2
+        exit 1
+    - name: Verify installed BrowserForge fingerprint dataset
+      if: ${{ inputs.browser == 'true' }}
+      shell: bash
+      run: .venv/bin/python -c "from camoucore.browserforge_model import ensure_browserforge_data; ensure_browserforge_data()"
+    # The cache holds the fetched BROWSER ASSET, so its key is that asset's
+    # digest, never the dependency graph: hashing uv.lock re-downloaded the
+    # 1.3 GiB bundle on every unrelated dependency bump.
+    - name: Resolve the pinned browser asset digest
+      if: ${{ inputs.browser == 'true' }}
+      id: browser-asset
+      shell: bash
+      run: |
+        digest="$(.venv/bin/python -c 'from scripts.camoucat_offline_fetch import pinned_assets, target_arch; print(pinned_assets(target_arch())[1])')"
+        echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+
+    - name: Cache Camoucat browser binary
+      if: ${{ inputs.browser == 'true' }}
+      id: camoucat
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ~/.cache/camoucat
+        key: camoucat-${{ runner.os }}-${{ steps.browser-asset.outputs.digest }}
+    - name: Install Camoucat browser binary
+      if: ${{ inputs.browser == 'true' && steps.camoucat.outputs.cache-hit != 'true' }}
+      shell: bash
+      run: .venv/bin/python -m camoucat fetch
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+    - name: Run pytest
+      shell: bash
+      env:
+        NO_PROXY: 127.0.0.1,localhost
+        CRAWLUTRON_HEADLESS: "false"
+        MARKER: ${{ inputs.marker }}
+        BROWSER: ${{ inputs.browser }}
+        SHARD: ${{ inputs.shard }}
+        SPLITS: ${{ inputs.splits }}
+        COLLECT_OUT: ${{ inputs.collect_out }}
+        DIST: ${{ inputs.dist }}
+      run: |
+        set -euo pipefail
+        # `all` means no marker selection: -m "" matches every test AND overrides
+        # pytest.ini's -m in addopts. Dropping -m would leave that default in force.
+        # Normalized before the collect below: `-m all` is a strict-markers error.
+        if [ "$MARKER" = "all" ]; then MARKER=""; fi
+        # One shard collects the whole selection; the split assigns that same
+        # collected set to every shard, so this inventory is the expected union.
+        if [ -n "$COLLECT_OUT" ] && [ "$SHARD" = "1" ]; then
+          .venv/bin/python -m pytest -m "$MARKER" --collect-only -q > "$COLLECT_OUT"
+        fi
+        set --
+        # A caller may forward --dist; the command line wins over pytest.ini's
+        # --dist in addopts.
+        if [ -n "$DIST" ]; then set -- --dist "$DIST"; fi
+        suffix=""
+        if [ -n "$SHARD" ]; then
+          # least_duration is the only order-independent algorithm (the default
+          # chunks randomized order); "$@" keeps --dist; the store is cached by CI.
+          set -- "$@" --splits "$SPLITS" --group "$SHARD" --splitting-algorithm least_duration
+          set -- "$@" --store-durations
+          suffix="-$SHARD"
+        fi
+        export COVERAGE_FILE=".coverage.${{ github.job }}$suffix"
+        cov_args="$(.venv/bin/python -m scripts.coverage_source_pkgs --cov-args)"
+        if [ -z "$cov_args" ]; then
+          echo "run-tests: refusing success: coverage source helper emitted no --cov flags" >&2
+          exit 1
+        fi
+        read -r -a COV_ARGS <<< "$cov_args"
+        if [ "$BROWSER" = "true" ]; then
+          exec xvfb-run -a .venv/bin/python -m pytest -m "$MARKER" "$@" "${COV_ARGS[@]}" --cov-report= --cov-append -p pytest_cov --junitxml="junit-${{ github.job }}$suffix-%p.xml"
+        fi
+        exec .venv/bin/python -m pytest -m "$MARKER" "$@" "${COV_ARGS[@]}" --cov-report= --cov-append -p pytest_cov --junitxml="junit-${{ github.job }}$suffix-%p.xml"
+    - name: Refuse success when the door ran no tests
+      shell: bash
+      env:
+        SHARD: ${{ inputs.shard }}
+      run: |
+        set -euo pipefail
+        shopt -s nullglob
+        suffix=""
+        if [ -n "$SHARD" ]; then suffix="-$SHARD"; fi
+        files=(junit-${{ github.job }}$suffix-*.xml)
+        coverage=".coverage.${{ github.job }}$suffix"
+        if [ ${#files[@]} -eq 0 ]; then
+          echo "door ran no tests: refusing success" >&2
+          exit 1
+        fi
+        ran=0
+        skipped=0
+        for f in "${files[@]}"; do
+          ran=$((ran + $(grep -c '<testcase ' "$f" || true)))
+          skipped=$((skipped + $(grep -c '<skipped' "$f" || true)))
+        done
+        if [ "$((ran - skipped))" -le 0 ]; then
+          echo "door ran no non-skipped tests: refusing success" >&2
+          exit 1
+        fi
+        if [ ! -s "$coverage" ]; then
+          echo "door produced no coverage data: refusing success" >&2
+          exit 1
+        fi

@@ -1,0 +1,302 @@
+"""Joined URLs are egress-filtered; the frontier grows through the funnel."""
+
+from __future__ import annotations
+
+import ast
+import pathlib
+
+from tests.chokepoint_paths import APP_ROOT
+from tests.chokepoint_walks import (
+    assignment_targets,
+    enclosing_function,
+    functions,
+    nodes_of,
+    offender_at,
+    parent_map,
+)
+from tests.invariants._layer_skips import SKIP_FRONTIER_ADMISSION
+from tests.rules import Bites, Registry, Rule
+
+# --------------------------------------------------------------------------- Unfiltered urljoin egress doors
+# (H class) detect_pagination read an href out of attacker-controlled HTML and returned
+
+_EGRESS_FILTERS = frozenset({"admit_or_none", "resolve"})
+
+
+def _is_urljoin_call(node: ast.expr) -> bool:
+    """True for a plain ``urljoin(...)`` call.
+
+    Takes the ``ast.expr`` its callers hold (an assignment's value, a return's
+    value) rather than the ``ast.AST`` the walk produced, and narrows inside.
+    """
+    return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "urljoin"
+
+
+def _unfiltered_urljoin_return_offenders(tree: ast.AST, path: pathlib.Path) -> list[str]:
+    """Flag a function returning a ``urljoin`` result with no egress filter -- a URL
+    out of untrusted text is an egress door once trusted, so the join and the filter
+    belong together, and "every consumer remembers" does not scale.
+    """
+    offenders: list[str] = []
+    for func in functions(tree):
+        joined: set[str] = set()
+        returns_raw = False
+        returns_binding = False
+        for node in nodes_of(func):
+            if isinstance(node, ast.Assign) and node.value is not None and _is_urljoin_call(node.value):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        joined.add(target.id)
+            elif isinstance(node, ast.Return) and node.value is not None:
+                if _is_urljoin_call(node.value):
+                    returns_raw = True
+                elif isinstance(node.value, ast.Name) and node.value.id in joined:
+                    returns_binding = True
+        if not (returns_raw or returns_binding):
+            continue
+        uses_filter = any(
+            (isinstance(n, ast.Name) and n.id in _EGRESS_FILTERS)
+            or (isinstance(n, ast.Attribute) and n.attr in _EGRESS_FILTERS)
+            for n in nodes_of(func)
+        )
+        if not uses_filter:
+            offenders.append(
+                offender_at(path, func, f"{func.name}() returns a urljoin with no egress filter")
+            )
+    return offenders
+
+
+JOINED_URLS_ARE_EGRESS_FILTERED = Rule(
+    name="joined-urls-are-egress-filtered",
+    find=_unfiltered_urljoin_return_offenders,
+    summary=(
+        "A URL resolved out of untrusted text becomes an egress door as soon as a "
+        "caller trusts it, so the join and the filter belong together; filter "
+        "joined URLs through NormalizedUrl.resolve / admit_or_none"
+    ),
+    bite=lambda: (
+        Bites(
+            "def detect_pagination(html, final_url):\n    return urljoin(final_url, href)\n",
+            "no egress filter",
+        ),
+        # A urljoin bound to a name and returned is the same leak.
+        Bites(
+            "def f(base, href):\n    u = urljoin(base, href)\n    return u\n",
+            "no egress filter",
+        ),
+    ),
+    clean=lambda: ("def f(base, href):\n    return base.resolve(href)\n",),
+)
+
+
+def _frontier_expression(node: ast.AST) -> bool:
+    return isinstance(node, ast.Attribute) and node.attr == "frontier"
+
+
+# The admission chokepoint owns the pattern it bans: admit_job_links is the one function allowed to grow a
+# frontier, so the sweep that bans direct growth everywhere else has to skip the module that defines it.
+_ADMISSION_CHOKEPOINT = "packages/core/src/crawlutron/admission/admission_links.py"
+
+
+def _direct_frontier_growth_offenders(
+    tree: ast.AST,
+    path: pathlib.Path,
+    *,
+    allowed_functions: frozenset[str] = frozenset(),
+) -> list[str]:
+    growth_methods = {"append", "extend", "insert"}
+    offenders: list[str] = []
+    parents = parent_map(tree)
+
+    def is_allowed(node: ast.AST) -> bool:
+        if not allowed_functions:
+            return False
+        owner = enclosing_function(node, parents)
+        if (
+            not isinstance(owner, ast.FunctionDef | ast.AsyncFunctionDef)
+            or owner.name not in allowed_functions
+        ):
+            return False
+        if owner.name == "normalize_job_state":
+            return (
+                isinstance(node, ast.Assign)
+                and any(_frontier_expression(target) for target in node.targets)
+                and isinstance(node.value, ast.Name)
+                and node.value.id == "frontier"
+            )
+        if owner.name in {"_admit_chunk", "admit_discovered_links"}:
+            # The admission chokepoint is the funnel's sanctioned owner.
+            return True
+        return (
+            owner.name == "_persist"
+            and isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.Attribute)
+            and _frontier_expression(node.value)
+        )
+
+    for node in nodes_of(tree):
+        if is_allowed(node):
+            continue
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr in growth_methods and _frontier_expression(node.func.value):
+                offenders.append(offender_at(path, node, "direct frontier growth bypasses admit_job_links"))
+        elif isinstance(node, ast.Assign | ast.AnnAssign | ast.AugAssign):
+            targets = assignment_targets(node)
+            if any(_frontier_expression(target) for target in targets):
+                offenders.append(offender_at(path, node, "frontier replacement bypasses admit_job_links"))
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Attribute):
+                if _frontier_expression(node.value):
+                    offenders.append(offender_at(path, node, "frontier alias bypasses admit_job_links"))
+                if node.value.attr == "append" and _frontier_expression(node.value.value):
+                    offenders.append(
+                        offender_at(path, node, "frontier method alias bypasses admit_job_links")
+                    )
+        elif isinstance(node, ast.Subscript) and _frontier_expression(node.value):
+            parent = parents.get(id(node))
+            if isinstance(parent, ast.Assign | ast.AugAssign | ast.AnnAssign):
+                offenders.append(offender_at(path, node, "frontier slice mutation bypasses admit_job_links"))
+    return offenders
+
+
+JOB_FRONTIER_GROWTH_ONLY_USES_FUNNEL = Rule(
+    name="job-frontier-growth-only-uses-funnel",
+    find=_direct_frontier_growth_offenders,
+    summary=(
+        "Grow whole-site frontiers only through admit_job_links: a direct append, "
+        "replacement, alias or slice mutation elsewhere re-opens the funnel every "
+        "other entry point is collapsed through"
+    ),
+    skip=SKIP_FRONTIER_ADMISSION,  # admit_job_links lives here
+    kwargs_for=lambda relative: (
+        {"allowed_functions": frozenset({"normalize_job_state"})}
+        if relative
+        in (
+            "packages/core/src/crawlutron/storage/job_store_state.py",
+            "packages/core/src/crawlutron/storage/job_store_read.py",
+        )
+        else {"allowed_functions": frozenset({"_persist"})}
+        if relative == "packages/core/src/crawlutron/storage/job_store.py"
+        else {"allowed_functions": frozenset({"admit_discovered_links", "_admit_chunk"})}
+        if relative == "packages/core/src/crawlutron/admission/admission_links.py"
+        else {}
+    ),
+    proof_path=APP_ROOT / "api" / "job_runner.py",
+    bite=lambda: (
+        Bites(
+            "def run(job, url):\n    job.frontier.append(url)\n",
+            "direct frontier growth bypasses admit_job_links",
+        ),
+        Bites(
+            "def run(job, url):\n    append = job.frontier.append\n    append(url)\n",
+            "frontier method alias bypasses admit_job_links",
+        ),
+        Bites(
+            "def run(job, url):\n    job.frontier += [url]\n",
+            "frontier replacement bypasses admit_job_links",
+        ),
+        Bites(
+            "def run(job, urls):\n    job.frontier = urls\n",
+            "frontier replacement bypasses admit_job_links",
+        ),
+        Bites(
+            "def run(job, url):\n    frontier = job.frontier\n    frontier.append(url)\n",
+            "frontier alias bypasses admit_job_links",
+        ),
+    ),
+    clean=lambda: ("async def run(job, links):\n    await admit_job_links(job, links)\n",),
+)
+
+
+_FILTER_NAMES = {
+    "is_analytics_host": "is_analytics_host",
+    "is_document_url": "is_document_url",
+    "safe_url.scope_match.scope_allows": "scope_allows",
+}
+
+
+def _imported_filter_names(tree: ast.Module) -> dict[str, str]:
+    aliases: dict[str, str] = {}
+    for node in nodes_of(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "safe_url.scope_match":
+            for imported in node.names:
+                canonical = f"{node.module}.{imported.name}"
+                if canonical in _FILTER_NAMES:
+                    aliases[imported.asname or imported.name] = _FILTER_NAMES[canonical]
+        elif isinstance(node, ast.Import):
+            for imported in node.names:
+                canonical = imported.name
+                if canonical in _FILTER_NAMES:
+                    aliases[imported.asname or imported.name] = _FILTER_NAMES[canonical]
+    return aliases
+
+
+def _shared_admission_filter_offenders(tree: ast.AST, path: pathlib.Path) -> list[str]:
+    assert isinstance(tree, ast.Module)
+    aliases = _imported_filter_names(tree)
+    parents = parent_map(tree)
+    function_calls: dict[ast.FunctionDef | ast.AsyncFunctionDef, set[str]] = {}
+    filter_names = set(_FILTER_NAMES.values())
+    for node in nodes_of(tree):
+        # The ladder answers as URL methods (is_analytics_host) or free predicates
+        # (scope_allows): a twin may re-inline either shape.
+        names: set[str] = set()
+        if isinstance(node, ast.Attribute) and node.attr in filter_names:
+            names.add(node.attr)
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            name = aliases.get(node.func.id, node.func.id)
+            if name in filter_names:
+                names.add(name)
+        else:
+            continue
+        owner = enclosing_function(node, parents)
+        if isinstance(owner, ast.FunctionDef | ast.AsyncFunctionDef):
+            function_calls.setdefault(owner, set()).update(names)
+    offenders: list[str] = []
+    for function, names in function_calls.items():
+        if len(names) >= 2:
+            offenders.append(offender_at(path, function, "recursive admission filter list is re-inlined"))
+    return offenders
+
+
+SHARED_ADMISSION_FILTER_SET_HAS_NO_TWIN_LIST = Rule(
+    name="shared-admission-filter-set-has-no-twin-list",
+    find=_shared_admission_filter_offenders,
+    summary=(
+        "The is_analytics_host / is_document_url / scope_allows filter ladder is one "
+        "shared list; a function re-inlining more than one of them by hand is a "
+        "twin that drifts from the chokepoint\u2019s future edits"
+    ),
+    skip=frozenset({_ADMISSION_CHOKEPOINT}),
+    bite=lambda: Bites(
+        "def expand(links, visited, scope):\n"
+        "    candidates = []\n"
+        "    for link in links:\n"
+        "        if link.url in visited: continue\n"
+        "        if link.url.is_analytics_host: continue\n"
+        "        if link.url.is_document_url: continue\n"
+        "        if scope is not None and not scope_allows(scope, link.url): continue\n"
+        "        candidates.append(link)\n"
+        "    return candidates\n",
+        "recursive admission filter list is re-inlined",
+    ),
+    clean=lambda: ("async def expand(links):\n    return await admit_discovered_links(links)\n",),
+)
+
+
+def test_job_frontier_detector_sanction_is_narrow():
+    path = APP_ROOT / "crawl" / "job_store.py"
+    allowed = frozenset({"normalize_job_state", "_persist"})
+    bad = ast.parse("def grow_frontier(job):\n    job.frontier.append('x')\n")
+    assert _direct_frontier_growth_offenders(bad, path, allowed_functions=allowed)
+    sanctioned = ast.parse("def normalize_job_state(job):\n    frontier = []\n    job.frontier = frontier\n")
+    assert not _direct_frontier_growth_offenders(sanctioned, path, allowed_functions=allowed)
+
+
+RULES = Registry(
+    (
+        JOINED_URLS_ARE_EGRESS_FILTERED,
+        JOB_FRONTIER_GROWTH_ONLY_USES_FUNNEL,
+        SHARED_ADMISSION_FILTER_SET_HAS_NO_TWIN_LIST,
+    )
+)
+test_rules_clean, test_rules_bite = RULES.as_tests()

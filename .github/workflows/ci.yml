@@ -1,0 +1,941 @@
+name: CI
+
+# The gates, and nothing else. This file is the single definition of "green".
+#
+# Pull requests run it top-level, so the required check keeps its name.
+# Pushes to main run it top-level too: release-please is dispatch-only now, so
+# this is the single push entry point. Tag pushes still enter through
+# release.yml, which calls this workflow as its first job. Both callers run
+# the gates on the exact commit inside their own run, and `needs` -- not a
+# cross-run conclusion lookup -- is the gate. A `push` trigger here would
+# otherwise run the whole battery a second time per commit; it no longer does.
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]   # tag pushes enter through release.yml, never here
+  workflow_call:
+    inputs:
+      tag:
+        description: Released tag to test (leave empty for this commit)
+        required: false
+        type: string
+        default: ""
+    # Forwarded explicitly by each caller; the image job's Docker Hub login reads them.
+    secrets:
+      DOCKERHUB_USERNAME:
+        required: false
+      DOCKERHUB_TOKEN:
+        required: false
+  # Kept so the suite can be re-run on demand against a given ref without
+  # opening a PR.
+  workflow_dispatch:
+
+# #624: CI needs no write scope -- it reports results, it never pushes.
+# Declared as the two scopes the jobs actually read (zizmor: read-all is overly
+# broad); a step that gains a new scope must name it here.
+permissions:
+  contents: read
+  pull-requests: read
+
+# PR runs cancel superseded pushes; caller runs (dispatch/tag) keep their own
+# group so a release never cancels or queues behind a top-level push run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      image: ${{ steps.image.outputs.build }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          fetch-depth: 1
+          fetch-tags: false
+          persist-credentials: false
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        id: filter
+        with:
+          filters: |
+            # Every path the service image's build context can see, derived from
+            # the Dockerfile COPY sources plus .dockerignore. A test pins this
+            # list to the Dockerfile, so a new COPY source cannot go stale here.
+            image:
+              - 'packages/**'
+              - 'apps/**'
+              - 'pyproject.toml'
+              - 'uv.lock'
+              - 'README.md'
+              - 'LICENSE'
+              - 'uvicorn-log-config.json'
+              - 'scripts/camoucat_offline_fetch.py'
+              - 'scripts/egress_proxy_sidecar.py'
+              - 'scripts/api_ingress_sidecar.py'
+              - 'scripts/healthcheck.py'
+              - '.dockerignore'
+              # The image's own build recipe: a broken change to it must be
+              # exercised here, not first on main.
+              - '.github/workflows/packaging.yml'
+      - name: Decide whether the container build can be skipped
+        id: image
+        # Only a pull request diff describes what the image will see: a
+        # dispatch, tag or main push has no meaningful base, and a merge can
+        # combine two clean PRs into a broken image.
+        env:
+          EVENT: ${{ github.event_name }}
+          CHANGED: ${{ steps.filter.outputs.image }}
+        run: |
+          if [ "$EVENT" = "pull_request" ] && [ "$CHANGED" = "false" ]; then
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  actionlint:
+    name: actionlint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          fetch-depth: 1
+          fetch-tags: false
+          persist-credentials: false
+      - uses: $/.github/actions/prepare
+      - name: actionlint
+        run: .venv/bin/pre-commit run actionlint --all-files
+
+  ruff:
+    name: ruff
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          fetch-depth: 1
+          fetch-tags: false
+          persist-credentials: false
+      - uses: $/.github/actions/prepare
+      - name: ruff
+        run: .venv/bin/pre-commit run ruff --all-files
+
+  ruff-format:
+    name: ruff format
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          fetch-depth: 1
+          fetch-tags: false
+          persist-credentials: false
+      - uses: $/.github/actions/prepare
+      - name: ruff format
+        run: .venv/bin/pre-commit run ruff-format --all-files
+
+  basedpyright:
+    name: basedpyright
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          fetch-depth: 1
+          fetch-tags: false
+          persist-credentials: false
+      - uses: $/.github/actions/prepare
+      - name: basedpyright
+        run: .venv/bin/pre-commit run basedpyright --all-files
+
+  jscpd:
+    name: jscpd
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          fetch-depth: 1
+          fetch-tags: false
+          persist-credentials: false
+      - uses: $/.github/actions/prepare
+      - name: jscpd
+        run: .venv/bin/pre-commit run jscpd --all-files
+
+  mypy:
+    name: mypy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          fetch-depth: 1
+          fetch-tags: false
+          persist-credentials: false
+      - uses: $/.github/actions/prepare
+      # The mypy hook shares its runner with the battery child; warming the
+      # incremental cache keeps the 60s gate wall from measuring contention.
+      - name: Pre-warm mypy cache
+        run: .venv/bin/python -m mypy
+      - name: mypy
+        run: .venv/bin/pre-commit run mypy --all-files
+
+  lock:
+    name: Lock freshness
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          fetch-depth: 1
+          fetch-tags: false
+          persist-credentials: false
+      - uses: $/.github/actions/prepare
+      - name: lock
+        run: .venv/bin/pre-commit run lock --all-files
+
+  vulture:
+    name: vulture
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          fetch-depth: 1
+          fetch-tags: false
+          persist-credentials: false
+      - uses: $/.github/actions/prepare
+      - name: vulture
+        run: .venv/bin/pre-commit run vulture --all-files
+
+  battery:
+    name: Test suite (battery)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Four duration-balanced shards cut the suite's wall time; the aggregate
+    # needs the job name, so every shard must pass. fail-fast is off so one
+    # red shard cannot cancel the coverage data of the others.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    # The battery is the ONLY fast-suite execution. It runs with coverage
+    # via PYTEST_ADDOPTS and uploads .coverage* + junit artifacts for the
+    # report-only coverage job to consume.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          # The one place the battery needs history: the policy-schema gate in
+          # tests/test_policy_schema_invariant.py reads `git log` over the commits
+          # that touched crawl_policy.py, and a shallow clone makes it pass over
+          # zero commits. It refuses a shallow clone rather than passing empty.
+          fetch-depth: 0
+          fetch-tags: false
+          persist-credentials: false
+      - uses: $/.github/actions/prepare
+      # The duration store is runtime truth: the battery measures it and nothing
+      # in the tree mirrors it. One immutable entry per commit: the key names the
+      # commit this run builds on, so every shard resolves the SAME entry; a miss
+      # is the quiet cold split. The `durations` job below is the single writer.
+      - name: Restore the canonical pytest duration store
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .test_durations
+          key: canonical-durations-${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
+          fail-on-cache-miss: false
+      # #949: on a cold-cache runner the battery's first imports are compile
+      # misses. Precompiling bytecode over the derived member src roots turns
+      # them into .pyc hits (the S4 pattern) so the run starts warm.
+      - name: Pre-warm bytecode for the battery
+        run: .venv/bin/python -m compileall -q packages/*/src tests scripts
+      - uses: $/.github/actions/run-tests
+        with:
+          shard: ${{ matrix.shard }}
+          splits: ${{ strategy.job-total }}
+          collect_out: collected-ids.txt
+      - name: Upload coverage data artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: coverage-data-battery-${{ matrix.shard }}
+          path: .coverage*
+          if-no-files-found: error
+          include-hidden-files: true
+      - name: Upload junit artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: junit-results-${{ matrix.shard }}
+          path: junit-*.xml
+          if-no-files-found: error
+      - name: Upload the shard duration store
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: durations-data-battery-${{ matrix.shard }}
+          path: .test_durations
+          if-no-files-found: error
+          include-hidden-files: true
+      # The inventory is a diagnostic input for the coverage union step, not a gate:
+      # a shard red before collection notes the miss instead of redding twice.
+      - name: Note a missing collected test inventory
+        if: ${{ always() && matrix.shard == 1 && hashFiles('collected-ids.txt') == '' }}
+        run: echo "::warning::shard 1 wrote no collected-ids.txt; the coverage shard-union step refuses it by name"
+      - name: Upload the collected test inventory
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() && matrix.shard == 1 && hashFiles('collected-ids.txt') != '' }}
+        with:
+          name: collected-ids
+          path: collected-ids.txt
+          if-no-files-found: error
+
+  # The single writer of the canonical duration store. The shards only read it;
+  # this job unions their measured stores over the restored base and saves ONE
+  # canonical entry per main commit, under that commit's sha: entries are
+  # immutable, so two commits' stores coexist and a PR never saves.
+  durations:
+    name: Duration store
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    needs: [battery]
+    # A gate wherever it can write; on main it must still run after a battery
+    # failure, so a missing shard store reds by name instead of hiding in a skip.
+    if: ${{ always() && (needs.battery.result == 'success' || (github.event_name == 'push' && github.ref == 'refs/heads/main')) }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          fetch-depth: 1
+          fetch-tags: false
+          persist-credentials: false
+      - uses: $/.github/actions/prepare
+      - name: Restore the canonical duration store
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .test_durations
+          key: canonical-durations-${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
+          fail-on-cache-miss: false
+      - name: Download the shard duration stores
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: durations-data-battery-*
+          path: shard-durations
+      - name: Union the shard stores into the canonical store
+        run: >-
+          .venv/bin/python -m scripts.merge_durations --base .test_durations
+          --shards shard-durations --out .test_durations
+      - name: Save the canonical duration store
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .test_durations
+          key: canonical-durations-${{ github.sha }}
+
+  # Coverage job: consumes artifacts from battery, real-pbkdf2 and test-browser
+  # (never re-runs tests), enforces both floors, then reports and uploads.
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    if: ${{ always() }}
+    needs: [changes, battery, real-pbkdf2, test-browser]
+    outputs:
+      # What the junit artifacts say behind a cancelled conclusion, read here
+      # because this job already holds the artifacts and the interpreter. The
+      # required aggregate prints it and has neither.
+      verdicts: ${{ steps.verdict.outputs.verdicts }}
+    permissions:
+      contents: read
+      pull-requests: read
+      # Codecov tokenless OIDC upload; ignored by every other job.
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          fetch-depth: 0
+          fetch-tags: false
+          persist-credentials: false
+      - uses: $/.github/actions/prepare
+      - name: Download battery coverage data
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ always() }}
+        with:
+          pattern: coverage-data-battery-*
+          path: .
+          merge-multiple: true
+      - name: Download battery junit results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ always() }}
+        with:
+          pattern: junit-results-*
+          path: junit/battery
+          merge-multiple: true
+      - name: Download the collected test inventory
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ !cancelled() && needs.battery.result == 'success' }}
+        with:
+          name: collected-ids
+          path: .
+      # The door judges each shard alone (it ran something, it was not all skips).
+      # This judges the UNION: an id in two shards or in none means the duration
+      # split diverged, which every per-shard check still reports as success.
+      - name: Assert the shards partition the collected suite
+        if: ${{ !cancelled() && needs.battery.result == 'success' }}
+        run: .venv/bin/python -m scripts.shard_union junit/battery collected-ids.txt
+      - name: Download real-pbkdf2 coverage data
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ always() && needs.real-pbkdf2.result != 'skipped' }}
+        with:
+          name: coverage-data-real-pbkdf2
+          path: .
+      - name: Download real-pbkdf2 junit results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ always() && needs.real-pbkdf2.result != 'skipped' }}
+        with:
+          name: junit-real-pbkdf2
+          path: junit/real-pbkdf2
+      - name: Download test-browser coverage data
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ always() && needs.test-browser.result != 'skipped' }}
+        with:
+          name: coverage-data-test-browser
+          path: .
+      - name: Download test-browser junit results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: ${{ always() && needs.test-browser.result != 'skipped' }}
+        with:
+          name: junit-test-browser
+          path: junit/test-browser
+      # A cancelled conclusion is all `needs` carries, and an incident can record
+      # a passed job as cancelled. The junit artifact uploaded before that is the
+      # evidence the conclusion cannot carry: record it for the aggregate gate.
+      - name: Name the evidence behind a cancelled job
+        id: verdict
+        if: ${{ always() && contains(needs.*.result, 'cancelled') }}
+        run: >-
+          .venv/bin/python -m scripts.job_verdicts --record
+          --evidence battery=junit/battery
+          --evidence real-pbkdf2=junit/real-pbkdf2
+          --evidence test-browser=junit/test-browser
+          --job battery="${{ needs.battery.result }}"
+          --job real-pbkdf2="${{ needs.real-pbkdf2.result }}"
+          --job test-browser="${{ needs.test-browser.result }}"
+          >> "$GITHUB_OUTPUT"
+      - name: Split battery JUnit by test family
+        run: .venv/bin/python -m scripts.split_junit junit/battery junit/split
+      # The floors measure whatever files combine sees: a lost shard shrinks the
+      # denominator and raises the percentage, so the census refuses partial data.
+      - name: Census the downloaded coverage data
+        if: ${{ !cancelled() }}
+        env:
+          REAL_PBKDF2: ${{ needs.real-pbkdf2.result }}
+          TEST_BROWSER: ${{ needs.test-browser.result }}
+        run: >-
+          .venv/bin/python -m scripts.coverage_census
+          --real-pbkdf2 "$REAL_PBKDF2"
+          --test-browser "$TEST_BROWSER"
+      - name: Combine coverage data
+        run: .venv/bin/python -m coverage combine
+      - name: Enforce coverage floors (global and per-package)
+        run: .venv/bin/python -m scripts.coverage_gate && .venv/bin/python -m scripts.coverage_floor_gate
+      - name: Enforce own-code diff coverage
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: .venv/bin/python -m scripts.coverage_own_diff --base "$BASE_SHA"
+      - name: Generate coverage reports
+        if: ${{ !cancelled() }}
+        run: .venv/bin/python -m scripts.coverage_reports
+      - name: Upload coverage XML to Codecov
+        if: ${{ !cancelled() }}
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
+        with:
+          files: coverage_reports/coverage.xml
+          flags: battery
+          use_oidc: true
+          fail_ci_if_error: false
+      - name: Upload combined coverage report artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: coverage-report
+          path: coverage_reports/
+          if-no-files-found: error
+      # Per-surface Codecov uploads with informational status.
+      # Uses !cancelled() so uploads run even when a prior job failed.
+      - name: Upload behavioral test results to Codecov
+        if: ${{ !cancelled() }}
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
+        with:
+          files: junit/split/behavioral/junit-*.xml
+          flags: behavioral
+          report_type: test_results
+          use_oidc: true
+          fail_ci_if_error: false
+      - name: Upload invariant test results to Codecov
+        if: ${{ !cancelled() }}
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
+        with:
+          files: junit/split/invariants/junit-*.xml
+          flags: invariants
+          report_type: test_results
+          use_oidc: true
+          fail_ci_if_error: false
+      - name: Upload real-pbkdf2 coverage to Codecov
+        if: ${{ !cancelled() && needs.real-pbkdf2.result != 'skipped' }}
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
+        with:
+          files: junit/real-pbkdf2/junit-real-pbkdf2-*.xml
+          flags: real-pbkdf2
+          report_type: test_results
+          use_oidc: true
+          fail_ci_if_error: false
+      - name: Upload test-browser coverage to Codecov
+        if: ${{ !cancelled() && needs.test-browser.result != 'skipped' }}
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
+        with:
+          files: junit/test-browser/junit-test-browser-*.xml
+          flags: test-browser
+          report_type: test_results
+          use_oidc: true
+          fail_ci_if_error: false
+
+  # The battery deselects `real_pbkdf2`, so the real 210k-iteration PBKDF2 path
+  # in storage/caller_key_store.py is never exercised by commit admission. This
+  # job runs that surface alone; the 1_000-iteration autouse clamp stays in
+  # place for the fast battery and is not weakened.
+  # Runs with coverage and uploads data artifact for the report-only coverage job.
+  # The job runs on every event (no job-level if), so its data always exists and the
+  # coverage job consumes it unconditionally; a changes filter here once dropped it.
+  real-pbkdf2:
+    name: Test suite (real PBKDF2)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          # Full history: this job runs the suite through the shared door, and the
+          # policy-schema gate in tests/test_policy_schema_invariant.py walks `git log`
+          # and refuses a shallow clone rather than passing over zero commits.
+          fetch-depth: 0
+          fetch-tags: false
+          persist-credentials: false
+      - uses: $/.github/actions/prepare
+      - uses: $/.github/actions/run-tests
+        with:
+          marker: "real_pbkdf2"
+      - name: Upload coverage data artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: coverage-data-real-pbkdf2
+          path: .coverage*
+          if-no-files-found: error
+          include-hidden-files: true
+      - name: Upload junit artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: junit-real-pbkdf2
+          path: junit-real-pbkdf2-*.xml
+          if-no-files-found: error
+
+  test-browser:
+    name: Test suite (browser)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    # Required. The job goes red when BrowserRenderer.render is short-circuited,
+    # so the green reflects a real browser rather than a double. It selects ONLY
+    # the `browser` marker on every trigger: a wider filter re-runs the whole
+    # fast suite, which is the expensive shape `ci-browser-marker-selection`
+    # refuses.
+    # Runs on every trigger; the coverage job reads this job's own result, never a
+    # changes filter (a filter the producer ignores silently drops measured data).
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          # Full history: the door is judged as reaching pytest on every trigger, and
+          # the policy-schema gate walks `git log` and refuses a shallow clone rather
+          # than passing over nothing.
+          fetch-depth: 0
+          fetch-tags: false
+          persist-credentials: false
+      - uses: $/.github/actions/prepare
+      - uses: $/.github/actions/prepare-browser
+      - uses: $/.github/actions/run-tests
+        with:
+          browser: true
+          marker: browser
+      - name: Upload coverage data artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: coverage-data-test-browser
+          path: .coverage*
+          if-no-files-found: error
+          include-hidden-files: true
+      - name: Upload junit artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: junit-test-browser
+          path: junit-test-browser-*.xml
+          if-no-files-found: error
+
+  # #623: dependency audit against the frozen lock. The export/pip-audit tools
+  # install inside CI's runner (owner-bandwidth is irrelevant there); the DB
+  # fetch is GitHub's advisory DB on their side.
+  # enable-cache: true for uv cache -- zizmor exception: this cache is read-only
+  # and scoped to the audit job; it does not affect gate integrity. Owner applies
+  # the exception via zizmor config; do not self-exempt.
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          fetch-depth: 1
+          fetch-tags: false
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - name: Audit the whole locked closure
+        run: |
+          # --all-extras, never --no-dev: the export must carry every distribution in the lock.
+          uv export --frozen --all-extras --no-emit-workspace --format requirements-txt --python 3.12 -o "$RUNNER_TEMP/lock.txt"
+          # --disable-pip: the hashed export is already resolved; pip resolution would re-resolve it and could differ from the lock.
+          # pip-audit is a TOOL in its own uv-tool environment, not a lock entry, so no exact version is derivable from this closure to pin; it stays unpinned deliberately.
+          # pip-audit exits 1 for advisories AND for a dead feed; its status is not the verdict.
+          uv tool run --python 3.12 pip-audit -r "$RUNNER_TEMP/lock.txt" --strict --format json -o "$RUNNER_TEMP/audit.json" --disable-pip || echo "pip-audit exited non-zero; the report is judged by content below"
+          python3 -m scripts.dependency_audit audit --export "$RUNNER_TEMP/lock.txt" --report "$RUNNER_TEMP/audit.json"
+
+  # #623: secret scanning over the whole tree and its history.
+  secret-scan:
+    name: Secret scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          fetch-depth: 0
+          fetch-tags: false
+          persist-credentials: false
+      - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # A gate like any other: no `needs`. It must not need `required`, because
+  # `required` needs zizmor -- that would be a cycle GitHub refuses to start.
+  zizmor:
+    name: zizmor
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          fetch-depth: 1
+          fetch-tags: false
+          persist-credentials: false
+      - uses: $/.github/actions/prepare
+      - name: zizmor
+        run: .venv/bin/pre-commit run zizmor --all-files
+
+  pin-verify:
+    name: pin-verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          fetch-depth: 1
+          fetch-tags: false
+          persist-credentials: false
+      - uses: $/.github/actions/prepare
+      - name: pin-verify check
+        run: .venv/bin/pre-commit run pin-verify --all-files
+
+  workflow-input:
+    name: Workflow input drift
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          fetch-depth: 1
+          fetch-tags: false
+          persist-credentials: false
+      - uses: $/.github/actions/prepare
+      - name: workflow-input
+        run: .venv/bin/pre-commit run workflow-input --all-files
+
+  pin-freshness:
+    name: pin-freshness
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          fetch-depth: 1
+          fetch-tags: false
+          persist-credentials: false
+      - uses: $/.github/actions/prepare
+      - name: pin-verify latest-stable check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: .venv/bin/python -m scripts.pin_verify outdated
+
+  # Dependency review -- checks for vulnerable/malicious dependencies in PRs.
+  # SHA-pinned, contents:read only. Runs on all PRs and main pushes.
+  dependency-review:
+    name: Dependency review
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout trusted tree
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          fetch-depth: 1
+          fetch-tags: false
+          persist-credentials: false
+      - name: Dependency review
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          config-file: '.github/dependency-review-config.yml'
+          base-ref: ${{ github.event.before && github.event.before != '0000000000000000000000000000000000000000' && github.event.before || github.event.pull_request.base.sha || github.sha }}
+          head-ref: ${{ github.event.pull_request.head.sha || github.sha }}
+
+  # One required check, and only on the PR path (this workflow runs top-level
+  # there, so the check name is unchanged). GitHub treats a skipped job as
+  # success, so the gates stay unconditional and this aggregate fails if any
+  # of them did not succeed. When this workflow is *called*, the aggregate is
+  # redundant -- any failed job fails the call -- but harmless.
+  required:
+    name: Required quality gate
+    if: ${{ always() }}
+    # Every gate job, and only gates: derived as `jobs` minus the two non-gates
+    # (`changes` produces filter outputs, this aggregate reports on the rest) and
+    # minus everything transitively downstream of this job (publishing reads the
+    # aggregate, it does not report to it). tests/_ci_contract.py derives the same
+    # set from the job graph and fails when this list and that derivation differ, so
+    # a new gate job cannot land invisible to the required check.
+    needs:
+      - actionlint
+      - ruff
+      - ruff-format
+      - basedpyright
+      - jscpd
+      - lock
+      - mypy
+      - vulture
+      - battery
+      - coverage
+      - durations
+      - real-pbkdf2
+      - test-browser
+      - audit
+      - secret-scan
+      - zizmor
+      - workflow-input
+      - pin-verify
+      - pin-freshness
+      - dependency-review
+      - packaging
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Require every gate to have succeeded
+        # Declared, not inherited: without errexit the step returns the exit
+        # code of its LAST test line, so a failed need in the middle would be
+        # reported as a passing required check.
+        shell: bash -e {0}
+        run: |
+          # cancelled/skipped means a job was killed or never ran; failure
+          # means it ran and failed. All redden the gate (#1720).
+          gate_check() {
+            local job="$1" result="$2"
+            case "$result" in
+              success) return 0 ;;
+              cancelled)
+                echo "##[error]gate job $job did not complete: concluded cancelled (killed; it may have passed first - read the evidence line before re-running)"
+                return 1 ;;
+              skipped)
+                echo "##[error]gate job $job did not complete: concluded skipped (never executed)"
+                return 1 ;;
+              *)
+                echo "##[error]gate job $job failed: concluded $result"
+                return 1 ;;
+            esac
+          }
+          gate_check actionlint "${{ needs.actionlint.result }}"
+          gate_check ruff "${{ needs.ruff.result }}"
+          gate_check ruff-format "${{ needs.ruff-format.result }}"
+          gate_check basedpyright "${{ needs.basedpyright.result }}"
+          gate_check jscpd "${{ needs.jscpd.result }}"
+          gate_check lock "${{ needs.lock.result }}"
+          gate_check mypy "${{ needs.mypy.result }}"
+          gate_check vulture "${{ needs.vulture.result }}"
+          gate_check battery "${{ needs.battery.result }}"
+          gate_check coverage "${{ needs.coverage.result }}"
+          gate_check durations "${{ needs.durations.result }}"
+          gate_check real-pbkdf2 "${{ needs.real-pbkdf2.result }}"
+          gate_check test-browser "${{ needs.test-browser.result }}"
+          gate_check audit "${{ needs.audit.result }}"
+          gate_check secret-scan "${{ needs.secret-scan.result }}"
+          gate_check zizmor "${{ needs.zizmor.result }}"
+          gate_check workflow-input "${{ needs.workflow-input.result }}"
+          gate_check pin-verify "${{ needs.pin-verify.result }}"
+          gate_check pin-freshness "${{ needs.pin-freshness.result }}"
+          gate_check dependency-review "${{ needs.dependency-review.result }}"
+          gate_check packaging "${{ needs.packaging.result }}"
+          # Filtered surfaces are no-op steps inside jobs that still report
+          # success; a skipped job would fail this aggregate by design.
+      # The evidence is read where the junit artifacts and the interpreter already
+      # are (the Coverage job publishes it as an output); this aggregate has no
+      # environment of its own, and it sits on the publish ancestry so it may not
+      # restore a cache to get one.
+      - name: Name the evidence behind a cancelled job
+        if: ${{ always() && contains(needs.*.result, 'cancelled') }}
+        env:
+          VERDICTS: ${{ needs.coverage.outputs.verdicts }}
+        run: |
+          if [ -n "$VERDICTS" ]; then
+            echo "##[error]required-gate evidence: $VERDICTS"
+          fi
+
+  # Dev builds go to TestPyPI on green main pushes only. Publishing
+  # authenticates with the repository's TestPyPI API token, so neither job
+  # needs OIDC; both live here at top level and the guard is load-bearing and
+  # must not be widened to dispatch or tags.
+  # Skip only when every declared distribution is already on TestPyPI; a new
+  # member with an existing root version must still publish.
+  testpypi-build:
+    name: Build dev distributions for TestPyPI
+    needs: [required]
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      skip-build: ${{ steps.check-version.outputs.skip }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag || github.sha }}
+          fetch-depth: 1
+          fetch-tags: false
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      # The decision is a pure door over every declared distribution's version;
+      # release-please owns those versions, no CI step rewrites them.
+      - name: Check if every declared version exists on TestPyPI
+        id: check-version
+        run: |
+          set -euo pipefail
+          SKIP="$(uv run --no-project --python 3.12 python scripts/testpypi_guard.py --index-url https://test.pypi.org)"
+          echo "skip=${SKIP}" >> "${GITHUB_OUTPUT}"
+          echo "TestPyPI build skip: ${SKIP}"
+      - name: Build and inspect every distribution
+        if: ${{ steps.check-version.outputs.skip != 'true' }}
+        run: |
+          set -euo pipefail
+          uv build --all-packages --out-dir dist
+          uv run --extra dev twine check --strict dist/*
+      - name: Stage the dev distributions
+        if: ${{ steps.check-version.outputs.skip != 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dev-dist
+          path: dist/
+          if-no-files-found: error
+
+  testpypi:
+    name: Publish dev builds to TestPyPI
+    needs: [testpypi-build]
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.testpypi-build.outputs.skip-build != 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: testpypi
+    permissions:
+      contents: read
+      # Trusted publishing mints the upload credential from this grant.
+      id-token: write
+    steps:
+      - name: Download the dev distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dev-dist
+          path: dist/
+      - name: Publish to TestPyPI (trusted publishing)
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://test.pypi.org/legacy/
+          packages-dir: dist/
+          skip-existing: true
+          # PEP 740 attestations are the trusted flow's default; pinned
+          # explicitly so the capability cannot silently regress.
+          attestations: true
+
+  # Packaging is a gate like any other: the ruleset requires its checks
+  # directly, so it runs BESIDE the gates and the aggregate waits for it,
+  # instead of the whole build queueing behind the battery. It publishes
+  # nothing. Calling it from here means the release workflows get it too.
+  packaging:
+    needs: [changes]
+    uses: $/.github/workflows/packaging.yml
+    with:
+      image: ${{ needs.changes.outputs.image }}
+      tag: ${{ inputs.tag || github.sha }}
+    secrets:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+      DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+    permissions:
+      contents: read

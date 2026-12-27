@@ -1,0 +1,248 @@
+"""Caps that must follow the host: browser pool, webhook width, worker pools.
+
+A cap fixed in source promises a machine it will not run on; these prove the
+width comes from the host, and that an out-of-range value is refused at the edge.
+"""
+
+from __future__ import annotations
+
+import importlib
+import re
+
+import pytest
+
+import crawlutron.runtime.pressure_sizing as rp
+import crawlutron.runtime.resource_budget as rb
+from crawlutron.config.settings import CrawlerSettings
+from tests._resource_caps_harness import GIB, host, semaphore_width
+from tests._walk_primitives import read_file_text
+from tests.chokepoint_paths import REPO_ROOT
+
+#: The operator docs that state a browser fleet size on a known host (#1925).
+_FLEET_DOCS = ("README.md", ".env.example", "apps/service/Dockerfile")
+
+#: The shared fleet sentence each copy must carry, with its two measured numbers.
+_FLEET_PROBE = re.compile(
+    r"Measured on a 64 GiB / 32-core host: (\d+) renderers with one worker, (\d+) each with four workers"
+)
+
+
+def _single_worker(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CRAWLUTRON_BROWSER_POOL_SIZE", "")
+    monkeypatch.setenv("CRAWLUTRON_WORKERS", "1")
+
+
+def test_the_browser_weight_is_a_fixed_cap_and_the_env_is_gone(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The renderer weight is engine sizing: no env read can move it.
+
+    Kills the mutant that re-reads CRAWLUTRON_BROWSER_RAM_BYTES: the weight
+    would then be 1 GiB under the environment set below.
+    """
+    monkeypatch.setenv("CRAWLUTRON_BROWSER_RAM_BYTES", str(GIB))
+    importlib.reload(rb)
+    importlib.reload(rp)
+    try:
+        assert rb.BROWSER_RSS_BYTES == 700 * 1024 * 1024
+    finally:
+        monkeypatch.delenv("CRAWLUTRON_BROWSER_RAM_BYTES", raising=False)
+        importlib.reload(rb)
+        importlib.reload(rp)
+
+
+def _prose(text: str) -> str:
+    """A document's comment and quote markers stripped, its whitespace collapsed."""
+    unmarked = " ".join(line.lstrip("#> \t") for line in text.splitlines())
+    return " ".join(unmarked.split())
+
+
+def _stated(doc: str, probe: re.Pattern[str]) -> tuple[tuple[int, ...], ...]:
+    """Every copy of a numeric claim in this doc, as the numbers it states; empty when absent."""
+    path = REPO_ROOT / doc
+    if not path.is_file():
+        return ()
+    prose = _prose(read_file_text(path))
+    return tuple(tuple(int(group) for group in match.groups()) for match in probe.finditer(prose))
+
+
+def _fleet_size(monkeypatch: pytest.MonkeyPatch, workers: int, ram_bytes: int = 64 * GIB) -> int:
+    """The per-process browser pool this host derives for this fleet size."""
+    monkeypatch.delenv("CRAWLUTRON_BROWSER_POOL_SIZE", raising=False)
+    monkeypatch.setenv("CRAWLUTRON_WORKERS", str(workers))
+    return rp.derive_browser_pool_size(ram_bytes)
+
+
+def test_the_operator_docs_state_the_derived_fleet_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every copy of the fleet-size claim is the derivation, never the multiply story (#1925)."""
+    host(monkeypatch, cpus=32.0, ram=64 * GIB)
+    size_one, size_four = _fleet_size(monkeypatch, 1), _fleet_size(monkeypatch, 4)
+    assert (size_one, size_four) == (46, 11)
+    expected = (size_one, size_four)
+    wrong: list[str] = []
+    for doc in _FLEET_DOCS:
+        stated = _stated(doc, _FLEET_PROBE)
+        if stated != (expected,):
+            wrong.append(f"{doc} states {stated or 'no copy of'} the claim; the derivation says {expected}")
+    assert not wrong, "operator docs disagree with derive_browser_pool_size():\n  " + "\n  ".join(wrong)
+
+
+def test_a_big_host_grows_the_browser_pool_past_four(monkeypatch: pytest.MonkeyPatch) -> None:
+    """64 GiB and 32 CPUs afford ~46 renderers; the old `min(size, 4)` refused them."""
+    host(monkeypatch, cpus=32.0, ram=64 * GIB)
+    _single_worker(monkeypatch)
+    assert rp.derive_browser_pool_size(64 * GIB) == 46
+
+
+def test_cpu_is_a_ceiling_not_only_ram(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two cores cannot drive 46 renderers however much RAM is installed."""
+    host(monkeypatch, cpus=2.0, ram=64 * GIB)
+    _single_worker(monkeypatch)
+    assert rp.derive_browser_pool_size(64 * GIB) == 4
+
+
+def test_a_constrained_cgroup_shrinks_the_pool_to_the_floor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Half a CPU on a 3 GiB limit drives one renderer: the floor, never zero."""
+    host(monkeypatch, cpus=0.5, ram=3 * GIB)
+    _single_worker(monkeypatch)
+    assert rp.derive_browser_pool_size(3 * GIB) == 1
+
+
+def test_an_undiscoverable_limit_still_yields_the_floor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No cgroup limit is not a reason to refuse every render."""
+    host(monkeypatch, cpus=8.0, ram=0)
+    _single_worker(monkeypatch)
+    assert rp.derive_browser_pool_size(0) == 1
+
+
+def test_webhook_width_follows_the_concurrency_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A budget of 8 background crawls on 32 cores runs 8, not the old fixed 4."""
+    host(monkeypatch, cpus=32.0, ram=64 * GIB)
+    assert rb.derived_webhook_concurrency(8) == 8
+
+
+def test_webhook_width_is_bounded_by_the_cpu_allowance(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 64-crawl budget on 4 cores parses 4 at a time."""
+    host(monkeypatch, cpus=4.0, ram=64 * GIB)
+    assert rb.derived_webhook_concurrency(64) == 4
+
+
+def test_webhook_width_never_falls_below_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A constrained cgroup still drains every accepted 202, one at a time."""
+    host(monkeypatch, cpus=0.5, ram=512 * 1024**2)
+    assert rb.derived_webhook_concurrency(4) == 1
+
+
+def test_the_default_concurrency_budget_is_derived(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The primitive itself cannot stay a fixed 4; its default is the RAM capacity."""
+    host(monkeypatch, cpus=32.0, ram=64 * GIB)
+    settings = CrawlerSettings.from_mapping({})
+    assert settings.global_concurrency == rp.derived_global_concurrency()
+    assert settings.global_concurrency > 4
+
+
+def test_an_out_of_range_concurrency_is_refused_with_a_named_reason(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An absurd budget falls back to the derived one and says why, never clamps silently."""
+    with caplog.at_level("WARNING"):
+        settings = CrawlerSettings.from_mapping({"CRAWLUTRON_GLOBAL_CONCURRENCY": "1000000"})
+    assert settings.global_concurrency == rp.derived_global_concurrency()
+    assert "operator_global_concurrency_out_of_range" in caplog.text
+
+
+def test_an_out_of_range_webhook_width_falls_back_to_the_derivation(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The same refusal at the other edge: derive, warn, never queue at 10^6."""
+    from crawlutron.service import async_crawl_runner as runner
+
+    host(monkeypatch, cpus=32.0, ram=64 * GIB)
+    monkeypatch.setenv("CRAWLUTRON_MAX_WEBHOOK_CONCURRENCY", "1000000")
+    with caplog.at_level("WARNING"):
+        width = semaphore_width(runner, CrawlerSettings.from_mapping({"CRAWLUTRON_GLOBAL_CONCURRENCY": "8"}))
+    assert width == rb.derived_webhook_concurrency(8)
+    assert "operator_webhook_concurrency_out_of_range" in caplog.text
+
+
+def test_the_width_derivation_reads_the_host_once_per_unchanged_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two admissions under one environment pay for the sense and the decision once.
+
+    Killer mutants: delete ``_CPU_ALLOWANCE`` (two sysfs reads) or ``_WIDTH_MEMO``
+    (two knob validations); each counter below reds on its own mutant.
+    """
+    host(monkeypatch, cpus=4.0, ram=8 * GIB)
+    monkeypatch.delenv("CRAWLUTRON_MAX_WEBHOOK_CONCURRENCY", raising=False)
+    reads: list[float] = []
+
+    def _sense() -> float:
+        reads.append(4.0)
+        return 4.0
+
+    validated: list[str] = []
+    real_get_env_int = rb.get_env_int
+
+    def _counted(name: str, default: int, **kwargs) -> int:
+        validated.append(name)
+        return real_get_env_int(name, default, **kwargs)
+
+    monkeypatch.setattr(rb, "read_cpu_quota", _sense)
+    monkeypatch.setattr(rb, "get_env_int", _counted)
+    assert (rb.webhook_crawl_width(8), rb.webhook_crawl_width(8)) == (4, 4)
+    assert len(reads) == 1, f"the width derivation read the CPU allowance {len(reads)} times"
+    assert len(validated) == 1, f"an unchanged environment re-decided the width {len(validated)} times"
+    # A changed knob is a new decision: the memo must not mask the environment.
+    monkeypatch.setenv("CRAWLUTRON_MAX_WEBHOOK_CONCURRENCY", "2")
+    assert rb.webhook_crawl_width(8) == 2, "the memoized width ignored a changed knob"
+
+
+def test_the_cpu_allowance_is_sensed_once_per_process(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The allowance is a process constant; a re-sense would make itself invisible.
+
+    Killer mutant: delete the ``_CPU_ALLOWANCE`` memo -- the second call re-senses the
+    quota and both the returned value and the captured count below red.
+    """
+    senses: list[float] = []
+
+    def _quota() -> float:
+        senses.append(4.0 if not senses else 2.0)
+        return senses[-1]
+
+    monkeypatch.setattr(rb, "read_cpu_quota", _quota)
+    assert rb.available_cpus() == 4.0
+    assert rb.available_cpus() == 4.0, "a mid-process re-sense changed the allowance"
+    assert len(senses) == 1, f"the allowance was sensed {len(senses)} times in one process"
+
+
+def test_an_out_of_range_knob_warns_once_per_distinct_value(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The refusal is logged once per value that earned it, not once per admission.
+
+    Killer mutants: drop the memo -- the repeated value warns twice; key the memo
+    without the knob text -- the SECOND distinct value stays silent, and its assertion reds.
+    """
+    host(monkeypatch, cpus=4.0, ram=8 * GIB)
+    monkeypatch.setenv("CRAWLUTRON_MAX_WEBHOOK_CONCURRENCY", "1000000")
+    with caplog.at_level("WARNING"):
+        widths = (rb.webhook_crawl_width(8), rb.webhook_crawl_width(8))
+    assert widths == (4, 4), f"the out-of-range knob produced widths {widths}"
+    warnings = [r for r in caplog.records if "operator_webhook_concurrency_out_of_range" in r.getMessage()]
+    assert len(warnings) == 1, f"one out-of-range value warned {len(warnings)} times"
+    monkeypatch.setenv("CRAWLUTRON_MAX_WEBHOOK_CONCURRENCY", "2000000")
+    with caplog.at_level("WARNING"):
+        assert rb.webhook_crawl_width(8) == 4
+    second = [r for r in caplog.records if "operator_webhook_concurrency_out_of_range" in r.getMessage()]
+    assert len(second) == 2, f"a distinct out-of-range value never warned again ({len(second)} total)"
+
+
+@pytest.mark.parametrize(
+    ("cpus", "doc", "dns", "store"),
+    [(32.0, 8, 32, 8), (4.0, 8, 16, 4), (0.5, 2, 4, 2)],
+    ids=["big-host", "four-cores", "half-a-core"],
+)
+def test_worker_pools_follow_the_cpu_allowance(cpus: float, doc: int, dns: int, store: int) -> None:
+    """One CPU allowance, three pools, each with its documented floor and ceiling."""
+    assert rb.document_extraction_concurrency(cpus=cpus) == doc
+    assert rb.dns_worker_count(cpus=cpus) == dns
+    assert rb.store_worker_count(cpus=cpus) == store

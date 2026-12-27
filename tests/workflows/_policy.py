@@ -1,0 +1,285 @@
+"""Admitted policy: constructing one IS admission against the live workflow tree."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from enum import Enum, StrEnum, auto
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
+
+from tests._admission_policy import STRICT, AdmissionPolicy, Reason, TargetLike
+from tests.workflows._admission import AdmittedModel, admit_or_none
+from tests.workflows._names import JobId, StepName, WorkflowStem
+
+
+@runtime_checkable
+class StepLike(Protocol):
+    name: str | None
+
+
+@runtime_checkable
+class JobLike(Protocol):
+    workflow: str
+    key: str
+    steps: tuple[StepLike, ...]
+
+
+@runtime_checkable
+class WorkflowLike(Protocol):
+    stem: str
+
+
+_REFUSALS = frozenset(
+    {
+        "missing_ceiling",
+        "ceiling_drift",
+        "stale_job",
+        "stale_step",
+        "empty_tree",
+        "invalid_waivers",
+    }
+)
+
+
+@dataclass(frozen=True)
+class Finding:
+    rule: RuleId
+    workflow: str
+    job: str
+    line: int
+    message: str
+
+
+if TYPE_CHECKING:
+    from tests.workflows._model import Workflow
+
+
+def workflow_finding(rule: RuleId, workflow: Workflow, message: str, *, line: int = 1) -> Finding:
+    """A workflow-level finding whose message carries the workflow path."""
+    return Finding(rule, workflow.stem, "", line, f"{workflow.path}: {message}")
+
+
+class Scope(Enum):
+    ALL = auto()
+    WITH_STEPS = auto()
+
+    def matches(self, job: object) -> bool:
+        return self is Scope.ALL or bool(getattr(job, "steps", ()))
+
+
+class RuleId(StrEnum):
+    CONTINUE_ON_ERROR = "continue-on-error"
+    NO_EVENT_SPLICING = "no-event-splicing-in-run"
+    NO_BARE_PYTEST = "no-bare-pytest"
+    NO_PIP_INSTALL = "no-pip-install"
+    NO_HEREDOC = "no-heredoc"
+    NEEDS_RESOLVE = "needs-resolve"
+    UNIQUE_STEP_IDS = "unique-step-ids"
+    DECLARES_PERMISSIONS = "declares-permissions"
+    HAS_TRIGGER = "has-trigger"
+    TESTS_USE_DOOR = "tests-use-door"
+    DOOR_NO_IF = "door-no-if"
+    SILENT_UPLOADS = "no-silent-uploads"
+    CODEQL_TRIGGERS = "codeql-triggers"
+    CODEQL_SECURITY_EVENTS_WRITE = "codeql-security-events-write"
+    CODEQL_REGISTRY_PIN = "codeql-registry-pin"
+    CODEQL_SECURITY_EXTENDED = "codeql-security-extended"
+    CODEQL_NO_BUILD_STEP = "codeql-no-build-step"
+    CODEQL_SINGLE_SARIF_UPLOAD = "codeql-single-sarif-upload"
+    NIGHTLY_TRIGGERS = "nightly-triggers"
+    NIGHTLY_NAME = "nightly-name"
+    NIGHTLY_CONCURRENCY = "nightly-concurrency"
+    NIGHTLY_DOOR_CALL = "nightly-door-call"
+    NIGHTLY_COVERAGE_REPORTS = "nightly-coverage-reports"
+    NIGHTLY_ARTIFACTS = "nightly-artifacts"
+    WEEKLY_TRIGGERS = "weekly-triggers"
+    WEEKLY_LOWEST_DIRECT = "weekly-lowest-direct"
+    WEEKLY_ARTIFACTS = "weekly-artifacts"
+    CI_SECRET_SCAN_FETCH_DEPTH = "ci-secret-scan-fetch-depth"
+    CI_DEPENDENCY_REVIEW_CHECKOUT = "ci-dependency-review-checkout"
+    CI_DEPENDENCY_REVIEW_REFS = "ci-dependency-review-refs"
+    CI_REAL_PBKDF2_DOOR = "ci-real-pbkdf2-door"
+    CI_ACTIONLINT_HOOK = "ci-actionlint-hook"
+    CI_BROWSER_BROWSERFORGE_DATASET = "ci-browser-browserforge-dataset"
+    CI_BROWSER_MARKER_SELECTION = "ci-browser-marker-selection"
+    CI_BYTECODE_COMPILEALL = "ci-bytecode-compileall"
+    CI_COVERAGE_NEEDS = "ci-coverage-needs"
+    CI_COVERAGE_IF_ALWAYS = "ci-coverage-if-always"
+    CI_COVERAGE_DOWNLOAD_ARTIFACTS = "ci-coverage-download-artifacts"
+    CI_COVERAGE_UPLOAD_HIDDEN = "ci-coverage-upload-hidden"
+    CI_COVERAGE_JUNIT_UPLOAD = "ci-coverage-junit-upload"
+    CI_COVERAGE_DISTINCT_JUNIT_PATHS = "ci-coverage-distinct-junit-paths"
+    CI_PACKAGING_READ_ONLY = "ci-packaging-read-only"
+    CI_GATE_JOBS_START_FROM_PREPARE = "ci-gate-jobs-start-from-prepare"
+    CI_SECURITY_PERMISSIONS = "ci-security-permissions"
+    CI_RELEASE_GATED_ON_CI = "ci-release-gated-on-ci"
+    CI_COVERAGE_UPLOADS_COVERAGE_XML = "ci-coverage-uploads-coverage-xml"
+    CI_COVERAGE_SINGLE_ARTIFACT = "ci-coverage-single-artifact"
+    CI_COVERAGE_FLOORS_ENFORCED = "ci-coverage-floors-enforced"
+    CI_COVERAGE_OWN_DIFF = "ci-coverage-own-diff"
+    CI_COVERAGE_FETCH_DEPTH = "ci-coverage-checkout-history"
+    PUBLISH_NO_CACHE_RESTORE = "publish-no-cache-restore"
+    PUBLISH_TRUSTED_ONLY = "publish-trusted-only"
+    CACHE_KEY_ADMISSION = "cache-key-admission"
+    CACHE_KEY_RENDER = "cache-key-render"
+
+
+class Waiver(AdmittedModel):
+    model_config = STRICT
+    rule: RuleId
+    workflow: WorkflowStem
+    job: JobId
+    step: StepName | None
+    reason: Reason
+
+
+WAIVERS: tuple[Waiver, ...] = (
+    Waiver(
+        rule=RuleId.NO_PIP_INSTALL,
+        workflow="weekly",
+        job="lowest-direct-resolution",
+        step="Install lowest-direct dependencies",
+        reason="The lowest-direct probe must resolve against an older graph on purpose",
+    ),
+)
+
+CEILINGS: Mapping[RuleId, int] = MappingProxyType(
+    {
+        RuleId.CONTINUE_ON_ERROR: 0,
+        RuleId.NO_EVENT_SPLICING: 0,
+        RuleId.NO_BARE_PYTEST: 0,
+        RuleId.NO_PIP_INSTALL: 1,
+        RuleId.NO_HEREDOC: 0,
+        RuleId.NEEDS_RESOLVE: 0,
+        RuleId.UNIQUE_STEP_IDS: 0,
+        RuleId.DECLARES_PERMISSIONS: 0,
+        RuleId.HAS_TRIGGER: 0,
+        RuleId.TESTS_USE_DOOR: 0,
+        RuleId.DOOR_NO_IF: 0,
+        RuleId.SILENT_UPLOADS: 0,
+        RuleId.CODEQL_TRIGGERS: 0,
+        RuleId.CODEQL_SECURITY_EVENTS_WRITE: 0,
+        RuleId.CODEQL_REGISTRY_PIN: 0,
+        RuleId.CODEQL_SECURITY_EXTENDED: 0,
+        RuleId.CODEQL_NO_BUILD_STEP: 0,
+        RuleId.CODEQL_SINGLE_SARIF_UPLOAD: 0,
+        RuleId.NIGHTLY_TRIGGERS: 0,
+        RuleId.NIGHTLY_NAME: 0,
+        RuleId.NIGHTLY_CONCURRENCY: 0,
+        RuleId.NIGHTLY_DOOR_CALL: 0,
+        RuleId.NIGHTLY_COVERAGE_REPORTS: 0,
+        RuleId.NIGHTLY_ARTIFACTS: 0,
+        RuleId.WEEKLY_TRIGGERS: 0,
+        RuleId.WEEKLY_LOWEST_DIRECT: 0,
+        RuleId.WEEKLY_ARTIFACTS: 0,
+        RuleId.CI_SECRET_SCAN_FETCH_DEPTH: 0,
+        RuleId.CI_DEPENDENCY_REVIEW_CHECKOUT: 0,
+        RuleId.CI_DEPENDENCY_REVIEW_REFS: 0,
+        RuleId.CI_REAL_PBKDF2_DOOR: 0,
+        RuleId.CI_ACTIONLINT_HOOK: 0,
+        RuleId.CI_BROWSER_BROWSERFORGE_DATASET: 0,
+        RuleId.CI_BROWSER_MARKER_SELECTION: 0,
+        RuleId.CI_BYTECODE_COMPILEALL: 0,
+        RuleId.CI_COVERAGE_NEEDS: 0,
+        RuleId.CI_COVERAGE_IF_ALWAYS: 0,
+        RuleId.CI_COVERAGE_DOWNLOAD_ARTIFACTS: 0,
+        RuleId.CI_COVERAGE_UPLOAD_HIDDEN: 0,
+        RuleId.CI_COVERAGE_JUNIT_UPLOAD: 0,
+        RuleId.CI_COVERAGE_DISTINCT_JUNIT_PATHS: 0,
+        RuleId.CI_PACKAGING_READ_ONLY: 0,
+        RuleId.CI_GATE_JOBS_START_FROM_PREPARE: 0,
+        RuleId.CI_SECURITY_PERMISSIONS: 0,
+        RuleId.CI_RELEASE_GATED_ON_CI: 0,
+        RuleId.CI_COVERAGE_UPLOADS_COVERAGE_XML: 0,
+        RuleId.CI_COVERAGE_SINGLE_ARTIFACT: 0,
+        RuleId.CI_COVERAGE_FLOORS_ENFORCED: 0,
+        RuleId.CI_COVERAGE_OWN_DIFF: 0,
+        RuleId.CI_COVERAGE_FETCH_DEPTH: 0,
+        RuleId.PUBLISH_NO_CACHE_RESTORE: 0,
+        RuleId.PUBLISH_TRUSTED_ONLY: 0,
+        RuleId.CACHE_KEY_ADMISSION: 0,
+        RuleId.CACHE_KEY_RENDER: 0,
+    }
+)
+
+
+def waived_continue_on_error(workflow: str, job: str, step: str | None) -> bool:
+    """Parse-door admission for one step; no tree needed, no Policy instance needed."""
+    return any(
+        item.rule is RuleId.CONTINUE_ON_ERROR
+        and item.workflow == workflow
+        and item.job == job
+        and item.step == step
+        for item in WAIVERS
+    )
+
+
+class Policy(AdmissionPolicy[Waiver]):
+    """An admitted waiver surface: every exemption names a live target and every
+    rule has a ceiling. No public constructor path skips admission."""
+
+    __slots__ = ()
+
+    RULE_IDS = tuple(RuleId)
+    REFUSALS = _REFUSALS
+
+    def _stale(self, waiver: Waiver, targets: Sequence[TargetLike]) -> str | None:
+        """The refusal for a waiver naming no live job, or a step its job lacks."""
+        job = next(
+            (
+                item
+                for item in targets
+                if isinstance(item, JobLike) and item.workflow == waiver.workflow and item.key == waiver.job
+            ),
+            None,
+        )
+        if job is None:
+            return "stale_job"
+        if waiver.step is not None and not any(step.name == waiver.step for step in job.steps):
+            return "stale_step"
+        return None
+
+    @classmethod
+    def create(cls, raw: object, *, context: Mapping[str, object] | None = None) -> Policy:
+        context = context or {}
+        raw_jobs, raw_workflows = context["jobs"], context["workflows"]
+        if not isinstance(raw_jobs, Sequence) or not isinstance(raw_workflows, Sequence):
+            raise ValueError("empty_tree")
+        jobs = tuple(item for item in raw_jobs if isinstance(item, JobLike))
+        workflows = tuple(item for item in raw_workflows if isinstance(item, WorkflowLike))
+        if len(jobs) != len(raw_jobs) or len(workflows) != len(raw_workflows) or not workflows:
+            raise ValueError("empty_tree")
+        ceilings = context.get("ceilings", CEILINGS)
+        if not isinstance(ceilings, Mapping) or set(ceilings) != set(RuleId):
+            raise ValueError("missing_ceiling")
+        if not isinstance(raw, tuple) or not all(isinstance(item, Waiver) for item in raw):
+            raise ValueError("invalid_waivers")
+        return cls(raw, jobs, ceilings=ceilings)
+
+    @classmethod
+    def admit_or_none(cls, raw: object, *, context: Mapping[str, object] | None = None) -> Policy | None:
+        return admit_or_none(lambda value: cls.create(value, context=context), raw)
+
+    def is_waived(self, workflow: str, job: str, step: str | None, rule: RuleId) -> bool:
+        """Whether an admitted waiver names this workflow job step for ``rule``."""
+        return any(
+            item.rule is rule and item.workflow == workflow and item.job == job and item.step == step
+            for item in self.waivers
+        )
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, _source_type, handler):
+        """Accept only an already-admitted Policy; raw waivers have no tree."""
+        from pydantic_core import core_schema
+
+        def _validate(value: object) -> Policy:
+            if isinstance(value, cls):
+                return value
+            raise TypeError(f"{cls.__name__} is admitted by construction, not validated")
+
+        return core_schema.no_info_plain_validator_function(_validate)
+
+
+def refusal_literals() -> frozenset[str]:
+    return Policy.REFUSALS

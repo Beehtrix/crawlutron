@@ -1,0 +1,125 @@
+"""Credentialed exception text never reaches a service log line (#1447).
+
+Each sink is driven through its public door; caplog scans the record's own
+fields, so a credential hidden in ``extra`` cannot pass as a clean message.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from unittest.mock import patch
+
+from crawlutron.config.settings import CrawlerSettings
+from crawlutron.models.crawl_request import CrawlRequest
+from crawlutron.service import async_crawl_runner, job_runner
+from crawlutron.service.policy_suggestions import policy_suggestions
+from crawlutron.storage.result_store import CrawlResultStore
+from tests._job_drivers import _seed_job
+from tests._job_harnesses import SERVICE_POLICY as POLICY
+from tests._job_harnesses import SERVICE_ROOT_URL as ROOT
+from tests._log_sink import ESCAPED_FIELD, HOSTILE_FIELD
+from tests._result_store_fixture import loop_permitted_store
+
+result_store = loop_permitted_store(lambda path: CrawlResultStore(path / "results.db"))
+
+LEAK = "s3cret-value"
+USERINFO = "user:pass"
+RAW = f"https://{USERINFO}@evil.example/x?token={LEAK}"
+PATH_SECRET = "s3cret-path"
+PATH_RAW = f"https://evil.example/{PATH_SECRET}/report"
+
+
+def _leaked(record: logging.LogRecord, *secrets: str) -> bool:
+    seen = " ".join(str(value) for value in vars(record).values())
+    return any(secret in seen for secret in (LEAK, USERINFO, *secrets))
+
+
+async def _failed_async_records(job_store, result_store, caplog, request_id, target):
+    """Run one failing async crawl and return its failure log records."""
+    job_store.create_single_shot(request_id, ROOT, {"url": ROOT})
+
+    async def failing_crawl(*args, **kwargs):
+        raise RuntimeError(target)
+
+    with patch("crawlutron.service.async_crawl_runner.execute_crawl", new=failing_crawl):
+        with caplog.at_level(logging.ERROR, logger="crawlutron.service.async_crawl_runner"):
+            await async_crawl_runner.run_async_crawl(
+                request_id,
+                CrawlRequest.model_validate({"url": ROOT}),
+                None,
+                CrawlerSettings.from_mapping({}),
+                job_store,
+                result_store,
+                asyncio.Event(),
+            )
+    return [r for r in caplog.records if r.getMessage() == "async_crawl_failed"]
+
+
+async def _job_runner_failure_records(job, job_store, monkeypatch, caplog, error):
+    """Run one job whose admission create fails and return the log records."""
+    from crawlutron.admission.admission import JobAdmissionContext
+
+    def boom(*args, **kwargs):
+        raise RuntimeError(error)
+
+    monkeypatch.setattr(JobAdmissionContext, "create", boom)
+    with caplog.at_level(logging.ERROR, logger="crawlutron.service.job_runner"):
+        await job_runner.run_job(job.job_id, job_store, CrawlerSettings.from_mapping({}), asyncio.Event())
+    return caplog.records
+
+
+async def test_async_crawl_failed_log_never_emits_a_credentialed_url(job_store, result_store, caplog):
+    """A failing crawl's terminal log must redact its error field, keeping the host."""
+    records = await _failed_async_records(job_store, result_store, caplog, "req-1", RAW)
+    assert [str(r.error) for r in records] == ["[REDACTED]"]
+
+
+async def test_async_crawl_failed_log_masks_a_credential_in_the_path(job_store, result_store, caplog):
+    """A crawl target's path can be the credential, so the failure sink masks it."""
+    records = await _failed_async_records(job_store, result_store, caplog, "req-path", PATH_RAW)
+    assert [str(r.error) for r in records] == ["[REDACTED]"]
+
+
+async def test_job_runner_failed_log_never_emits_a_credentialed_url(job_store, caplog, monkeypatch):
+    """The job-runner failure sink logs structured text, never exc_info or %r text."""
+    job = _seed_job(job_store, ROOT, POLICY, frontier=[ROOT])
+    records = [
+        r
+        for r in await _job_runner_failure_records(job, job_store, monkeypatch, caplog, RAW)
+        if r.getMessage().startswith("job_runner_failed")
+    ]
+    assert records
+    assert all(r.exc_info is None for r in records)
+    assert not any(_leaked(r) for r in records)
+
+
+HOSTILE_JOB_ID = HOSTILE_FIELD
+ESCAPED_JOB_ID = ESCAPED_FIELD
+
+
+async def test_job_runner_failed_escapes_a_forged_job_id(job_store, caplog, monkeypatch):
+    """Kills the mutant that logs job_id raw beside the door-redacted error."""
+    from crawlutron.storage.safe_db import allow_on_loop
+
+    with allow_on_loop():
+        job = job_store.create(ROOT, POLICY, job_id=HOSTILE_JOB_ID)
+    record = next(
+        r
+        for r in await _job_runner_failure_records(job, job_store, monkeypatch, caplog, "boom")
+        if r.getMessage() == "job_runner_failed"
+    )
+    assert record.__dict__["job_id"] == ESCAPED_JOB_ID
+
+
+async def test_policy_suggestions_skip_log_never_emits_a_credentialed_url(result_store, caplog):
+    """The malformed-row skip must redact pydantic's raw validation text."""
+    await result_store.aput("crawl_bad", {"request_id": "crawl_bad", "results": RAW})
+    with caplog.at_level(logging.WARNING, logger="crawlutron.service.policy_suggestions"):
+        response = await policy_suggestions(
+            result_store=result_store, settings=CrawlerSettings.from_mapping({})
+        )
+    assert response.records_skipped == 1
+    records = [r for r in caplog.records if r.getMessage() == "policy_suggestions_skip_malformed"]
+    assert records
+    assert not any(_leaked(r) for r in records)

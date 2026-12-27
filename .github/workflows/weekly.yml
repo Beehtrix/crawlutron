@@ -1,0 +1,185 @@
+name: Weekly
+
+on:
+  schedule:
+    - cron: "0 4 * * 0"  # Weekly on Sunday 4am UTC
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lowest-direct-resolution:
+    name: Lowest-direct resolution probe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          enable-cache: false
+
+      - name: Compile lowest-direct resolution
+        run: uv pip compile --resolution lowest-direct pyproject.toml -o /tmp/lowest-direct.txt --python 3.12
+
+      - name: Create clean virtual environment
+        run: uv venv /tmp/lowest-venv --python 3.12 --seed
+
+      - name: Install lowest-direct dependencies
+        run: uv pip install --python /tmp/lowest-venv/bin/python -r /tmp/lowest-direct.txt
+
+      - name: Verify all workspace members import successfully
+        run: |
+          /tmp/lowest-venv/bin/python -c "
+          import sys
+          packages = [
+              'crawlutron-admit',
+              'crawlutron',
+              'crawlutron_cli',
+              'crawlutron_extract',
+              'crawlutron_mcp',
+              'crawlutron_mcp_app',
+              'crawlutron_rest',
+              'crawlutron_sdk',
+              'crawlutron_service',
+              'safe_url',
+          ]
+          for pkg in packages:
+              try:
+                  __import__(pkg.replace('-', '_'))
+                  print(f'OK: {pkg}')
+              except ImportError as e:
+                  print(f'FAIL: {pkg} - {e}')
+                  sys.exit(1)
+          print('All packages imported successfully')
+          "
+
+      - name: Upload resolution probe results
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: lowest-direct-resolution-probe
+          path: /tmp/lowest-direct.txt
+          if-no-files-found: error
+
+  mutation-probe:
+    name: Weekly mutmut mutation probe
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Setup uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install the frozen environment
+        run: uv sync --frozen --extra dev
+        env:
+          UV_PYTHON_PREFERENCE: only-system
+        shell: bash
+
+      - name: Run the bounded weekly mutation probe
+        run: .venv/bin/python -m scripts.mutation_probe
+
+  registry-upstream:
+    name: Upstream pin registry verification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 1
+          fetch-tags: false
+          persist-credentials: false
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Setup uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          enable-cache: false
+      - name: Install the frozen dev environment
+        run: uv sync --frozen --extra dev
+        env:
+          UV_PYTHON_PREFERENCE: only-system
+      - name: Verify every pinned tag upstream
+        run: .venv/bin/python -m scripts.pin_verify refresh
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  manifest-drift-guard:
+    name: Action-manifest snapshot drift guard
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+        with:
+          python-version: "3.12"
+      - name: Setup uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          enable-cache: false
+      - name: Install the frozen dev environment
+        run: uv sync --frozen --extra dev
+        env:
+          UV_PYTHON_PREFERENCE: only-system
+      - name: Re-fetch every pinned action manifest and vendor snapshots
+        run: .venv/bin/python -m scripts.vendor_action_snapshots
+        env:
+          # The fetch is a read without a write scope: the runner token only stops
+          # the anonymous quota from making the guard red for a network reason.
+          GH_TOKEN: ${{ github.token }}
+      - name: Fail if a pin or its vendored snapshot is absent from the snapshot tree
+        run: .venv/bin/python -m scripts.pin_verify check
+      - name: Fail if any vendored snapshot drifted from its pinned manifest
+        run: git diff --exit-code -- .github/action-snapshots
+      - name: Fail if the vendorer left any untracked file in the snapshot tree
+        run: |
+          status="$(git status --porcelain --untracked-files=all -- .github/action-snapshots)"
+          if [ -n "$status" ]; then
+            printf '%s\n' "$status"
+            exit 1
+          fi

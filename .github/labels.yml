@@ -1,0 +1,144 @@
+# Issue-label vocabulary: the one source the tagger and the repo sync both read.
+#
+# `labels` is the frozen allow-list: every label the repository may carry, with
+# the colour and description the sync enforces. `fields` derives each family's
+# value vocabulary from those names, so a family member is added once, here.
+# `protect` names labels another tool owns the meaning of, and `aliases` moves
+# an old name onto its canonical one without losing the carriers.
+#
+# The `milestone:*` family is RETIRED (2026-12-13): every carrier's milestone
+# FIELD is set and the labels are deleted from the repo. The migration reads
+# its prefix from `scripts.labels_manifest`, so a stale label would still be
+# migrated rather than resurrected as a new family.
+# `autorelease:*` is release-please's state; deleting it opens a duplicate
+# release PR. `dependencies`/`github_actions`/`python:uv` are Dependabot's.
+version: 1
+marker: "managed:tagger"
+protect:
+  names: ["dependencies", "github_actions", "python:uv"]
+  prefixes: ["autorelease:"]
+fields:
+  kind: {prefix: "kind:", single: true, synonyms: {}}
+  area: {prefix: "area:", synonyms: {}}
+  severity: {prefix: "severity:", single: true, synonyms: {minor: low, moderate: medium}}
+inline: '(?<![a-z])(?P<field>{fields})\s*:\s*(?P<value>[a-z][a-z-]*)(?![a-z0-9])'
+title:
+  pattern: '^(?P<type>[a-z]+)(?:\((?P<scope>[^)]*)\))?!?:'
+  types: {fix: "kind:defect", feat: "kind:enhancement", perf: "kind:perf", test: "area:tests", docs: "area:docs"}
+  scopes:
+    admit: "area:admission"
+    boundaries: "area:correctness"
+    cffi: "area:transport"
+    ci: "area:infra"
+    config: "area:config"
+    deps: "area:packaging"
+    extract: "area:extraction"
+    gates: "area:invariants-gates"
+    image: "area:packaging"
+    invariants: "area:invariants-gates"
+    jobs: "area:orchestration"
+    mcp: "area:mcp"
+    packaging: "area:packaging"
+    rest: "area:api"
+    safe-url: "area:security"
+    sdk: "area:api"
+    security: "area:security"
+    spill: "area:storage"
+    storage: "area:storage"
+    tests: "area:tests"
+    tooling: "area:scripts"
+    transport: "area:transport"
+# Prose rules: the words an issue's own text can use to name a kind or an area.
+# The workflow renders these into .github/labeler.yml and the dry run reads the
+# same table through `_prose`, so one table decides both. `paths` anchors an
+# area on a repository path (the path or anything under it); every path must
+# exist, so a renamed package reds here instead of rotting. Severity is refused
+# by the loader: a severity is a judgment, not a word in a body.
+prose:
+  paths:
+    "packages/rest": api
+    "packages/extract": extraction
+    "packages/mcp": mcp
+    "packages/crawlutron-admit": admission
+    "packages/sdk": api
+    "packages/safe-url": security
+    "packages/core/src/crawlutron/storage": storage
+    "packages/core/src/crawlutron/transport": transport
+    "packages/core/src/crawlutron/transport/scheduler.py": orchestration
+  kind:
+    defect: ['\bregression\b', '\bcrash(?:es|ed)?\b']
+    security: ['\bvulnerab(?:le|ility)\b', '\bCVE-\d{4}-\d+\b', '\bSSRF\b']
+    test-gap: ['\btest gap\b', '\bmissing tests?\b', '\buntested\b']
+    doc-lie: ['\bdoc-lie\b', '\bstale (?:comment|docstring|docs?)\b']
+    hygiene: ['\bdead code\b']
+    perf: ['\boptimi[sz]e\b']
+    gate-hole: ['\bgate hole\b', '\bhollow guard\b', '\bvacuous guard\b']
+    hardening: ['\bdefense in depth\b']
+  area:
+    invariants-gates: ['\bchokepoint\b']
+    storage: ['\bjob store\b']
+    auth-keys: ['\bPBKDF2\b', '\bcaller key\b']
+    watches: ['\bwatch store\b', '\bregister_watch\b']
+    webhooks: ['\bwebhook\b']
+    orchestration: ['\bfrontier\b']
+    tests: ['\bmutation testing\b']
+# No live label is a rename of another today; the section is the door a later
+# rename goes through, and the sync refuses while any carrier is left.
+aliases: {}
+labels:
+  "managed:tagger": {color: "ededed", description: "Set by the label tagger; a rerun rewrites nothing"}
+  "kind:defect": {color: "6c757d", description: "Kind: defect"}
+  "kind:doc-lie": {color: "6c757d", description: "Kind: doc-lie"}
+  "kind:hygiene": {color: "6c757d", description: "Kind: hygiene"}
+  "kind:gate-hole": {color: "6c757d", description: "Kind: gate-hole"}
+  "kind:test-gap": {color: "6c757d", description: "Kind: test-gap"}
+  "kind:test-pin": {color: "6c757d", description: "Kind: test-pin"}
+  "kind:lean": {color: "6c757d", description: "Kind: lean"}
+  "kind:concurrency": {color: "6c757d", description: "Kind: concurrency"}
+  "kind:security": {color: "6c757d", description: "Kind: security"}
+  "kind:perf": {color: "6c757d", description: "Kind: perf"}
+  "kind:architecture": {color: "6c757d", description: "Kind: architecture"}
+  "kind:process": {color: "6c757d", description: "Kind: process"}
+  "kind:roadmap": {color: "6c757d", description: "Kind: roadmap"}
+  "kind:hardening": {color: "ededed", description: ""}
+  "kind:enhancement": {color: "0E8A16", description: "Kind: enhancement"}
+  "area:admission": {color: "0075ca", description: "Area: admission"}
+  "area:auth-keys": {color: "0075ca", description: "Area: auth-keys"}
+  "area:extraction": {color: "0075ca", description: "Area: extraction"}
+  "area:transport": {color: "0075ca", description: "Area: transport"}
+  "area:orchestration": {color: "0075ca", description: "Area: orchestration"}
+  "area:storage": {color: "0075ca", description: "Area: storage"}
+  "area:api": {color: "0075ca", description: "Area: api"}
+  "area:mcp": {color: "0075ca", description: "Area: mcp"}
+  "area:search": {color: "0075ca", description: "Area: search"}
+  "area:watches": {color: "0075ca", description: "Area: watches"}
+  "area:webhooks": {color: "0075ca", description: "Area: webhooks"}
+  "area:scripts": {color: "0075ca", description: "Area: scripts"}
+  "area:invariants-gates": {color: "0075ca", description: "Area: invariants-gates"}
+  "area:tests": {color: "0075ca", description: "Area: tests"}
+  "area:docs": {color: "0075ca", description: "Area: docs"}
+  "area:config": {color: "0075ca", description: "Area: config"}
+  "area:infra": {color: "0075ca", description: "Area: infra"}
+  "area:packaging": {color: "0075ca", description: "Area: packaging"}
+  "area:correctness": {color: "0075ca", description: "Area: correctness"}
+  "area:performance": {color: "0075ca", description: "Area: performance"}
+  "area:release": {color: "0075ca", description: "Area: release"}
+  "area:security": {color: "0075ca", description: "Area: security"}
+  "area:roadmap": {color: "1D76DB", description: "Roadmap / milestone planning"}
+  "severity:critical": {color: "d73a4a", description: "Blocks release; security/correctness failure"}
+  "severity:high": {color: "e99695", description: "Serious defect or gate hole; fix before release"}
+  "severity:medium": {color: "fbca04", description: "Should fix; not release-blocking"}
+  "severity:low": {color: "c2e0c6", description: "Minor / polish / latent"}
+  accessibility: {color: "f143ab", description: "Barrier affecting people with disabilities"}
+  duplicate: {color: "cfd3d7", description: "This issue or pull request already exists"}
+  "good first issue": {color: "7057ff", description: "Good for newcomers"}
+  "help wanted": {color: "008672", description: "Extra attention is needed"}
+  invalid: {color: "e4e669", description: "This doesn't seem right"}
+  question: {color: "d876e3", description: "Further information is requested"}
+  wontfix: {color: "ffffff", description: "This will not be worked on"}
+  "Picked Up By Opencode Agent": {color: "5319E7", description: "Set by the opencode-issues-list plugin while an agent is working on this issue"}
+  dependencies: {color: "0366d6", description: "Pull requests that update a dependency file"}
+  github_actions: {color: "000000", description: "Pull requests that update GitHub Actions code"}
+  "python:uv": {color: "2b67c6", description: "Pull requests that update python:uv code"}
+  "autorelease: pending": {color: "ededed", description: ""}
+  "autorelease: tagged": {color: "ededed", description: ""}

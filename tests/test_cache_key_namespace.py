@@ -1,0 +1,22 @@
+"""Two crawls sharing headers but not identity never share a cache entry (#544/S5)."""
+
+from crawlutron.transport.content_cache_key import build_content_cache_key
+from safe_url.normalized_url import NormalizedUrl
+from tests._policy_factories import UNRESTRICTED_HOST_POLICY
+
+
+def _key(namespace: str) -> str:
+    return build_content_cache_key(
+        NormalizedUrl("https://example.com/page", policy=UNRESTRICTED_HOST_POLICY),
+        "http",
+        {},
+        None,
+        None,
+        None,
+        cookie_namespace=namespace,
+    )
+
+
+def test_different_namespaces_yield_different_keys() -> None:
+    assert _key("tenant-a") != _key("tenant-b")
+    assert _key("tenant-a") == _key("tenant-a")

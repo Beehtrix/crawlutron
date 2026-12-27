@@ -1,0 +1,77 @@
+"""Contract tests for the bounded-execution regex chokepoint (N-1)."""
+
+import threading
+
+import pytest
+
+from safe_url.safe_regex import (
+    RegexTimeout,
+    UnsafePattern,
+    compile_untrusted,
+    match_bounded,
+)
+
+
+class TestCompileUntrusted:
+    def test_none_passthrough(self):
+        assert compile_untrusted(None) is None
+
+    def test_valid_pattern_compiles(self):
+        compiled = compile_untrusted(r"^https://example\.com/")
+        assert compiled is not None, "a safe pattern must compile"
+        assert compiled.search("https://example.com/x")
+
+    def test_overlong_pattern_rejected(self):
+        with pytest.raises(UnsafePattern):
+            compile_untrusted("a" * 257)
+
+    def test_empty_pattern_rejected(self):
+        with pytest.raises(UnsafePattern):
+            compile_untrusted("")
+
+    def test_unparseable_pattern_rejected(self):
+        with pytest.raises(UnsafePattern):
+            compile_untrusted("(((a")
+
+
+class TestMatchBounded:
+    def test_benign_match_completes(self):
+        compiled = compile_untrusted(r"https://(\w+)\.test/")
+        assert compiled is not None
+        assert match_bounded(compiled, "https://foo.test/x")
+
+    def test_fullmatch_and_match_ops(self):
+        compiled = compile_untrusted(r"\d+")
+        assert compiled is not None
+        assert match_bounded(compiled, "123", op="fullmatch")
+        assert match_bounded(compiled, "a123b", op="search")
+
+    def _assert_bounded_timeout(self, pattern: str, text: str) -> None:
+        """A pattern that must hit the bound without a leftover thread: both halves
+        pass alone for the wrong reason -- an unbounded engine returns a match, and a
+        thread-abandoning engine leaves a worker -- so pin both, for every shape.
+        """
+        compiled = compile_untrusted(pattern)
+        assert compiled is not None
+        threads_before = threading.active_count()
+        with pytest.raises(RegexTimeout):
+            match_bounded(compiled, text, timeout=0.05)
+        # A real bounded wait (via threading, not time.sleep) lets a leaked thread
+        # reveal itself even under fast_sleeps, which no-ops time.sleep.
+        threading.Event().wait(0.2)
+        assert threading.active_count() <= threads_before, "match left a thread behind"
+
+    def test_pathological_pattern_times_out_instead_of_hanging(self):
+        # The N-1 class: nested quantifiers meeting a non-matching tail.
+        self._assert_bounded_timeout(r"^(a|aa)+((a|aa)+)*x", "a" * 60 + "!")
+
+    def test_timeout_bounds_exponential_backtracking(self):
+        # A shape the regex engine cannot optimize away: (a|aa)+b against a non-matching run of a's backtracks
+        # exponentially.
+        self._assert_bounded_timeout(r"(a|aa)+b", "a" * 80 + "c")
+
+    def test_matching_input_unaffected_by_timeout(self):
+        # Same pattern, matching input: completes immediately (the bound must not degrade legitimate matches).
+        compiled = compile_untrusted(r"(a|aa)+b")
+        assert compiled is not None
+        assert match_bounded(compiled, "a" * 80 + "b", timeout=0.05)

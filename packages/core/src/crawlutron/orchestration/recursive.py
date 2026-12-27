@@ -1,0 +1,464 @@
+"""Recursive crawl dispatch (bounded BFS) with self-tuning admission."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from collections import deque
+from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack
+from typing import Protocol, cast
+
+from crawlutron.admission.admission_links import admit_discovered_links, remaining_page_capacity
+from crawlutron.admission.admission_scope import gather_robots_decisions
+from crawlutron.focus import select_priority_batch
+from crawlutron.models.crawl_result import EngineCrawlResult
+from crawlutron.models.crawl_task import CrawlTask
+from crawlutron.models.policy_manifest import PolicyDecisionLog
+from crawlutron.orchestration.admission_stall import (
+    AdmissionStallGuard,
+    BatchStages,
+    crawl_batches,
+    spill_admission_stalled,
+    spill_result,
+)
+from crawlutron.orchestration.recursive_state import CrawlRun, CrawlState
+from crawlutron.orchestration.resource_governor import (
+    ResourceGovernor,
+    build_resource_governor,
+)
+from crawlutron.runtime.metrics import MetricsStore, get_metrics
+from crawlutron.storage.spill_store import CrawlSpillStore
+from crawlutron.transport.results import failed_result_for
+from crawlutron.transport.scheduler import DomainScheduler
+from crawlutron.vocabulary.limits import MAX_FRONTIER_ENTRIES
+from crawlutron.vocabulary.strategies import BROWSER_STRATEGIES
+from crawlutron.vocabulary.taxonomy import is_transient_classification
+from crawlutron_admit import AdmissionRefused, Count, LaneId, Want
+from crawlutron_admit.sensing.pressure_gates import ResourceGate
+from safe_url.host_policy import HostPolicy
+from safe_url.normalized_url import NormalizedUrl
+from safe_url.url_redaction import redact_url
+
+logger = logging.getLogger(__name__)
+
+# A transiently-failed URL is requeued, not dead; the cap stops an unreachable host.
+MAX_TRANSIENT_REQUEUES = 3
+
+# One admitted item: (depth, task), named once so stage boundaries reference it.
+type _Admitted = tuple[int, CrawlTask]
+
+
+class _LeasedBatch(list[_Admitted]):
+    """A selected batch whose admission lease stays live until its work ends."""
+
+    def __init__(self, jobs: list[_Admitted], stack: AsyncExitStack) -> None:
+        super().__init__(jobs)
+        self.stack = stack
+
+    async def release_lease(self) -> None:
+        """Close the lease after the crawl stage consumed this batch."""
+        await self.stack.aclose()
+
+
+class _PinProvider(Protocol):
+    """The one scheduler method admission reads: ``get_pinned_strategy``."""
+
+    def get_pinned_strategy(self, domain: str) -> str | None: ...
+
+
+def _pinned_strategy(scheduler: _PinProvider, task: CrawlTask) -> str | None:
+    """The strategy this task's domain is pinned to, or None when unpinned."""
+    return scheduler.get_pinned_strategy(task.domain)
+
+
+def _take_and_bucket(
+    frontier: deque[tuple[int, CrawlTask]],
+    scheduler: _PinProvider,
+    limit: int,
+    *,
+    priority: Callable[[_Admitted], float] | None = None,
+) -> tuple[list[_Admitted], list[_Admitted]]:
+    """Pop up to ``limit`` tasks, bucketing by tier in one pass.
+    Returns ``(http_items, browser_items)``; the caller slices and returns excess.
+    With a ``priority`` the best-ranked tasks are taken and the rest keep their order.
+    """
+    if priority is None:
+        taken: list[_Admitted] = []
+        for _ in range(min(limit, len(frontier))):
+            taken.append(frontier.popleft())
+    else:
+        taken, remaining = select_priority_batch(list(frontier), limit, priority=priority)
+        frontier.clear()
+        frontier.extend(remaining)
+    http_items: list[_Admitted] = []
+    browser_items: list[_Admitted] = []
+    for item in taken:
+        bucket = browser_items if _pinned_strategy(scheduler, item[1]) in BROWSER_STRATEGIES else http_items
+        bucket.append(item)
+    return http_items, browser_items
+
+
+async def _robots_admitted_batch(
+    run: CrawlRun,
+    state: CrawlState,
+    batch: list[_Admitted],
+) -> list[_Admitted]:
+    pending: list[_Admitted] = []
+    seen_in_batch: set[NormalizedUrl] = set()
+    for depth, job in batch:
+        if job.normalized_url in state.visited or job.normalized_url in seen_in_batch:
+            continue
+        seen_in_batch.add(job.normalized_url)
+        pending.append((depth, job))
+    urls: list[NormalizedUrl] = [job.normalized_url for _, job in pending]
+    decisions: list[tuple[bool, float | None, bool]] = [(True, None, False)] * len(pending)
+    if run.respect_robots:
+        decisions = await gather_robots_decisions(
+            urls,
+            run.robots_allows,
+            run.robots_crawl_delay,
+            timeout_seconds=run.robots_timeout_seconds,
+            deadline_slack_seconds=run.robots_deadline_slack_seconds,
+        )
+    allowed_jobs: list[_Admitted] = []
+    for (depth, job), (allowed, delay, degraded) in zip(pending, decisions, strict=True):
+        if run.respect_robots and degraded:
+            # A deadline artifact is retryable, never a denial: requeue it and
+            # leave it unvisited so a later pass re-checks it; the cap is the bound.
+            if requeue_transient(
+                job,
+                depth=depth,
+                frontier=state.frontier,
+                attempts=state.transient_requeues,
+            ):
+                continue
+            await spill_admission_stalled(run, job, reason=None)
+            continue
+        if run.respect_robots and not allowed:
+            await _spill_recursive(
+                run,
+                job,
+                await run.robots_disallowed(job),
+                include_text=run.include_text,
+            )
+            state.visited.add(job.normalized_url)
+            continue
+        if run.respect_robots and delay and delay > 0:
+            run.scheduler.set_domain_min_delay(job.domain, delay)
+        allowed_jobs.append((depth, job))
+        state.visited.add(job.normalized_url)
+    return allowed_jobs
+
+
+async def _spill_recursive(
+    run: CrawlRun,
+    job: CrawlTask,
+    result: EngineCrawlResult,
+    *,
+    include_text: bool,
+) -> None:
+    await spill_result(
+        run.spill,
+        run.request_id,
+        job.index,
+        result,
+        include_html=run.include_html,
+        include_text=include_text,
+        max_payload_bytes=run.max_spill_payload_bytes,
+        delivery_failures=run.delivery_failures,
+    )
+
+
+async def admit_recursive_batch(
+    run: CrawlRun,
+    state: CrawlState,
+    metrics: MetricsStore,
+) -> list[_Admitted]:
+    """Resource-gate the frontier, then robots-filter whatever survived."""
+    admitted = await _resource_admitted_batch(run, state, metrics)
+    try:
+        selected = await _robots_admitted_batch(run, state, admitted)
+    except BaseException:
+        await admitted.stack.aclose()
+        raise
+    return _LeasedBatch(selected, admitted.stack)
+
+
+async def _resource_admitted_batch(
+    run: CrawlRun,
+    state: CrawlState,
+    metrics: MetricsStore,
+) -> _LeasedBatch:
+    """Size the batch in the one admission authority, then select from the frontier."""
+    metrics.resource_memory_utilization = run.resource_gate.memory_ratio()
+    metrics.resource_cpu_utilization = run.resource_gate.cpu_ratio()
+    remaining = remaining_page_capacity(state.page_count, run.max_pages)
+    if remaining is None:
+        take = min(len(state.frontier), MAX_FRONTIER_ENTRIES)
+    else:
+        take = min(len(state.frontier), remaining)
+    http_items, browser_items = _take_and_bucket(state.frontier, run.scheduler, take, priority=state.priority)
+    want = Want.of(general=Count(len(http_items)), heavy=Count(len(browser_items)))
+    stack = AsyncExitStack()
+    try:
+        granted = await stack.enter_async_context(run.admission.admit(want))
+        admit_http = granted.allocation.for_lane(LaneId.GENERAL).value
+        admit_browser = granted.allocation.for_lane(LaneId.HEAVY).value
+        if granted.scale.value < 1.0:
+            await metrics.record_throttle()
+    except AdmissionRefused:
+        await stack.aclose()
+        admit_http = admit_browser = 0
+        await metrics.record_throttle()
+    except BaseException:
+        await stack.aclose()
+        raise
+    selected = http_items[:admit_http] + browser_items[:admit_browser]
+    excess = http_items[admit_http:] + browser_items[admit_browser:]
+    for item in reversed(excess):
+        state.frontier.appendleft(item)
+    return _LeasedBatch(selected, stack)
+
+
+def _engine_envelope(job: CrawlTask, exc: Exception) -> EngineCrawlResult:
+    """Crawl-pipeline failure envelope for the domain scheduler, which is generic
+    over the result shape: this pipeline supplies how a broken job is represented,
+    reporting via ``CrawlTask.original_url``.
+    """
+    return failed_result_for(job, exc, url_of=lambda j: j.original_url)
+
+
+def requeue_transient(
+    task: CrawlTask,
+    *,
+    depth: int,
+    frontier: deque[tuple[int, CrawlTask]],
+    attempts: dict[NormalizedUrl, int],
+) -> bool:
+    """Re-queue a transiently-failed task to the frontier tail, up to the cap:
+    returns True (the caller must not record a permanent failure) or False when
+    the cap exhausts. Transience is the taxonomy's call; this owns only the bound.
+    """
+    count = attempts.get(task.normalized_url, 0)
+    if count >= MAX_TRANSIENT_REQUEUES:
+        return False
+    attempts[task.normalized_url] = count + 1
+    # Depth stays unchanged: a retry is not a deeper crawl, and the tail
+    # re-queue preserves BFS order so one batch cannot starve the rest.
+    frontier.append((depth, task))
+    return True
+
+
+async def _seed_recursive_frontier(
+    run: CrawlRun,
+    state: CrawlState,
+    frontier: deque[tuple[int, CrawlTask]],
+    seed_identities: set[NormalizedUrl],
+) -> None:
+    if not run.seed_sitemaps:
+        return
+    for seed in await run.sitemap_seeds():
+        if seed in seed_identities:
+            continue
+        seed_identities.add(seed)
+        task = CrawlTask(
+            index=state.next_index,
+            original_url=seed.raw,
+            normalized_url=seed,
+        )
+        frontier.append((0, task))
+        state.next_index += 1
+
+
+async def crawl_recursive_batch(
+    run: CrawlRun,
+    allowed_jobs: list[tuple[int, CrawlTask]],
+) -> dict[int, EngineCrawlResult] | None:
+    if not allowed_jobs:
+        return {}
+    return await run.scheduler.run(
+        [job for _, job in allowed_jobs],
+        run.worker,
+        failed_result=_engine_envelope,
+    )
+
+
+async def _commit_recursive_result(
+    run: CrawlRun,
+    state: CrawlState,
+    job: CrawlTask,
+    depth: int,
+    result: EngineCrawlResult,
+) -> bool:
+    if is_transient_classification(result.classification) and requeue_transient(
+        job,
+        depth=depth,
+        frontier=state.frontier,
+        attempts=state.transient_requeues,
+    ):
+        state.visited.discard(job.normalized_url)
+        return False
+    await _spill_recursive(run, job, result, include_text=run.include_text)
+    state.page_count += 1
+    return True
+
+
+async def _expand_recursive_result(
+    run: CrawlRun,
+    state: CrawlState,
+    depth: int,
+    result: EngineCrawlResult,
+) -> None:
+    outcome = await admit_discovered_links(
+        result.discovered_links,
+        source_depth=depth,
+        max_depth=run.max_depth,
+        max_pages=run.max_pages,
+        known=state.known,
+        frontier=state.frontier,
+        make_entry=state.make_admitted_task,
+        scope=run.scope,
+        want_document_bodies=run.want_document_bodies,
+        respect_robots=run.respect_robots,
+        robots_allows=run.robots_allows,
+        robots_crawl_delay=run.robots_crawl_delay,
+        commit_crawl_delay=lambda domain, delay: run.scheduler.set_domain_min_delay(domain, delay),
+        host_policy=run.host_policy,
+        robots_timeout_seconds=run.robots_timeout_seconds,
+        decisions=run.decisions,
+    )
+    # The delta is the primary path: unioning it copies nothing whole.
+    # The max-depth early return yields an empty delta, a no-op here.
+    state.known |= outcome.known_delta
+    if outcome.cap_truncated:
+        state.cap_truncated = True
+
+
+async def commit_recursive_results(
+    run: CrawlRun,
+    state: CrawlState,
+    allowed_jobs: list[tuple[int, CrawlTask]],
+    scheduled_results: dict[int, EngineCrawlResult] | None,
+) -> None:
+    scheduled_results = cast("dict[int, EngineCrawlResult]", scheduled_results)
+    for depth, job in allowed_jobs:
+        result = scheduled_results[job.index]
+        if not await _commit_recursive_result(run, state, job, depth, result):
+            continue
+        if depth >= run.max_depth:
+            continue
+        try:
+            await _expand_recursive_result(run, state, depth, result)
+        except Exception:
+            # One job's link admission must not abort the whole dispatch loop:
+            # drop that job's links and let the rest of the batch continue.
+            url_attr = result.normalized_url.raw if result.normalized_url else "<unknown>"
+            logger.warning("link_admission_failed", extra={"url": redact_url(url_attr)})
+
+
+async def _start_recursive_state(
+    run: CrawlRun,
+    jobs: list[CrawlTask],
+) -> CrawlState:
+    seed_identities: set[NormalizedUrl] = {job.normalized_url for job in jobs}
+    state = CrawlState(
+        frontier=deque((0, job) for job in jobs),
+        visited=set(),
+        next_index=len(jobs),
+        known=set(seed_identities),
+    )
+    try:
+        await _seed_recursive_frontier(run, state, state.frontier, seed_identities)
+    except Exception:
+        logger.warning("sitemap_seed_failed")
+    state.known |= seed_identities  # the sitemap seeds the seeding call added
+    return state
+
+
+async def _run_recursive_stages(
+    run: CrawlRun,
+    jobs: list[CrawlTask],
+    max_pages: int,
+    shutdown_event: asyncio.Event,
+    stall_guard: AdmissionStallGuard | None,
+) -> list[int]:
+    state = await _start_recursive_state(run, jobs)
+    await crawl_batches(
+        run,
+        state,
+        stall_guard or AdmissionStallGuard(),
+        shutdown_event,
+        get_metrics(),
+        max_pages,
+        BatchStages(admit_recursive_batch, crawl_recursive_batch, commit_recursive_results),
+    )
+    return sorted(set(run.delivery_failures))
+
+
+async def run_recursive_crawl(
+    *,
+    jobs: list[CrawlTask],
+    scheduler: DomainScheduler,
+    worker: Callable[[CrawlTask], Awaitable[EngineCrawlResult]],
+    robots_allows: Callable[[NormalizedUrl], Awaitable[bool]],
+    robots_crawl_delay: Callable[[NormalizedUrl], Awaitable[float | None]] | None = None,
+    robots_disallowed: Callable[[CrawlTask], Awaitable[EngineCrawlResult]],
+    sitemap_seeds: Callable[[], Awaitable[list[NormalizedUrl]]],
+    spill: CrawlSpillStore | None,
+    request_id: str,
+    shutdown_event: asyncio.Event,
+    max_depth: int,
+    max_pages: int,
+    respect_robots: bool,
+    include_html: bool,
+    include_text: bool,
+    want_document_bodies: bool,
+    scope: NormalizedUrl | None,
+    global_concurrency: int,
+    seed_sitemaps: bool,
+    resource_gate: ResourceGate,
+    admission: ResourceGovernor | None = None,
+    host_policy: HostPolicy,
+    robots_timeout_seconds: float = 30.0,
+    stall_guard: AdmissionStallGuard | None = None,
+    decisions: PolicyDecisionLog | None = None,
+    max_payload_bytes: int | None = None,
+) -> list[int]:
+    run = CrawlRun(
+        scheduler=scheduler,
+        worker=worker,
+        robots_allows=robots_allows,
+        robots_crawl_delay=robots_crawl_delay,
+        robots_disallowed=robots_disallowed,
+        sitemap_seeds=sitemap_seeds,
+        spill=spill,
+        request_id=request_id,
+        max_depth=max_depth,
+        max_pages=max_pages,
+        respect_robots=respect_robots,
+        include_html=include_html,
+        include_text=include_text,
+        want_document_bodies=want_document_bodies,
+        scope=scope,
+        global_concurrency=global_concurrency,
+        seed_sitemaps=seed_sitemaps,
+        resource_gate=resource_gate,
+        admission=admission or build_resource_governor(resource_gate),
+        host_policy=host_policy,
+        robots_timeout_seconds=robots_timeout_seconds,
+        decisions=decisions or PolicyDecisionLog(),
+        max_spill_payload_bytes=max_payload_bytes,
+    )
+    return await _run_recursive_stages(run, jobs, max_pages, shutdown_event, stall_guard)
+
+
+__all__ = [
+    "CrawlRun",
+    "CrawlState",
+    "admit_recursive_batch",
+    "commit_recursive_results",
+    "crawl_recursive_batch",
+    "requeue_transient",
+    "run_recursive_crawl",
+]

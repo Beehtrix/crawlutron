@@ -1,0 +1,64 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+report/
+# Build artifacts from `python -m build` / editable installs (#26).
+dist/
+build/
+# Both spellings: a linked worktree reaches the venv through a `.venv` symlink,
+# which the trailing-slash form does not match -- and a committed symlink into
+# one checkout's venv is worse than no venv at all.
+.venv/
+.venv
+.dynamic-task-ledger.json
+*.egg-info/
+.cache/
+.mypy_cache/
+.ruff_cache/
+.gate_fanout/
+.coverage
+htmlcov/
+# Session-analysis residue written by the cortexkit tooling. It is ephemeral
+# per-session output, not project content, and its own managed block already
+# declares `magic-context/` untracked -- the historian XML under it was
+# committed anyway, which is how a directory full of transcript digests ended
+# up in the tree this service is extracted from.
+.cortexkit/
+logs/
+# Ephemeral tool output this service does not commit: skylos's analysis cache,
+# cortexkit dynamic-task logs, and the coverage report directory.
+.skylos/
+.dynamic-task-debug/
+.dynamic-task-logs/
+coverage_reports/
+# /cache/ anchors to the repo root: bare `cache/` would gitignore
+# .github/action-snapshots/actions/cache/, but vendored snapshots are tracked.
+/cache/
+.env
+tmp/
+*.log
+junit-*.xml
+# The pytest-split duration store is runtime truth owned by CI's cache; the
+# guard quarantines a corrupt one beside it, so both spellings stay untracked.
+.test_durations
+.test_durations.unreadable
+.DS_Store
+
+.coverage.*
+.opencode
+.hardstand/
+
+# Local CodeQL analysis artifacts.
+codeql-db/
+results.sarif
+
+# Dispatch workspace briefs -- never committed.
+BRIEF*.md
+FIX*.md
+
+# Local operating doctrine; AGENTS.md.example is the public template (#1196).
+# Ignored so internal process stays out of the repo, AND never blocks a checkout
+# that a worktree symlink points at (hardstand links it in via a setup step).
+AGENTS.md
+
+

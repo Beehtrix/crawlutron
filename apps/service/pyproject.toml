@@ -1,0 +1,52 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: FastAPI",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Internet :: WWW/HTTP",
+    "Topic :: Text Processing :: Markup :: HTML",
+]
+name = "crawlutron-api"
+version = "0.3.1"
+description = "The Crawlutron service app: owns the Dockerfile and the running container"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Adam Barber" }]
+dependencies = [
+    # The FastAPI surface this app serves. `packages/rest` stays the library;
+    # this app is the deployable unit that declares how it runs.
+    "crawlutron-rest>=0.7.0",
+    # The settings home the runtime contract resolves its knobs through, and the
+    # env reader it bounds the worker count with.
+    "crawlutron-core>=0.7.0",
+    # The server the container command starts; pinned to the lock's resolution.
+    "uvicorn[standard]==0.55.0",
+]
+
+[project.scripts]
+# How the service runs, declared once: the image's command and an operator's
+# terminal start the same door.
+crawlutron-service = "crawlutron_service.__main__:main"
+
+[tool.uv.sources]
+crawlutron-core = { workspace = true }
+crawlutron-rest = { workspace = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/crawlutron_service"]
+
+[project.urls]
+Homepage = "https://github.com/adambarber/crawlutron"
+Issues = "https://github.com/adambarber/crawlutron/issues"
+Changelog = "https://github.com/adambarber/crawlutron/blob/main/CHANGELOG.md"
+Security = "https://github.com/adambarber/crawlutron/blob/main/SECURITY.md"

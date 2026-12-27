@@ -1,0 +1,63 @@
+# The duplication baseline travels with the gate that enforces it and holds the
+# known, reviewed pairs this service is allowed to carry. A hash proves the list
+# and the gate agree, not that a human approved the duplication — so this file
+# is covered by an owner review on every change. The live rulesets API answers
+# 200: ruleset 27797688 requires every change to arrive by PR with green CI,
+# and 27797690 requires one approval. This entry requests the named owner, but
+# `require_code_owner_review` is false in both, so owner review is a convention.
+#
+# Root-relative, because the service is its own repository now. This path used
+# to carry a monorepo prefix naming a directory that does not exist here - the
+# same prefix .github/workflows/ci.yml warns cannot survive a file copy - so it
+# named nothing and matched no file. The owner moved off
+# `@dev-stack` for the same reason: it was a placeholder from the pre-extraction
+# layout rather than anyone who reviews anything.
+.jscpd.json @adambarber
+
+# Release tooling: changes to the release workflow, prepare action, roster,
+# and runbook require release-owner review. These files sit on the trust
+# boundary between CI green and a published artifact.
+.github/workflows/rehearsal.yml @adambarber
+.github/workflows/released.yml @adambarber
+.github/workflows/release.yml @adambarber
+.github/workflows/release-verify.yml @adambarber
+.github/workflows/release-backfill.yml @adambarber
+.github/workflows/release-please.yml @adambarber
+.github/workflows/ci.yml @adambarber
+.github/workflows/weekly.yml @adambarber
+.github/workflows/scorecard.yml @adambarber
+.github/workflows/nightly.yml @adambarber
+.github/workflows/packaging.yml @adambarber
+# The issue tagger and the one label vocabulary its config renders from.
+.github/workflows/labels.yml @adambarber
+.github/labels.yml @adambarber
+.github/labeler.yml @adambarber
+.github/actions/prepare/action.yml @adambarber
+.github/zizmor.yml @adambarber
+.github/versions.toml @adambarber
+scripts/release/_common.py @adambarber
+scripts/release/_replay_report.py @adambarber
+scripts/release/_replay_selection.py @adambarber
+scripts/release/version_replay.py @adambarber
+scripts/release/image.py @adambarber
+scripts/release/attestation_bundle.py @adambarber
+scripts/release/image_health.py @adambarber
+scripts/release/dockerfile_heredoc.py @adambarber
+scripts/buildkit_pin.py @adambarber
+utils/image_health_model.py @adambarber
+tests/test_buildkit_pin.py @adambarber
+tests/release/test_image_health_dockerfile.py @adambarber
+tests/release/test_image_health_dockerfile_corpus.py @adambarber
+scripts/release/image_smoke.py @adambarber
+scripts/release/publication_predicate.py @adambarber
+scripts/release/sign_image_digests.py @adambarber
+scripts/release/verify_published.py @adambarber
+.github/attestation/ @adambarber
+docs/RELEASE.md @adambarber
+# The image definition the release script resolves: the app's own Dockerfile sits on the
+# publish boundary, so changing how the image is built needs the same review.
+apps/service/Dockerfile @adambarber
+
+# Everything else is owned by the same account. The last matching pattern wins,
+# so this catch-all deliberately sits after every path-specific row above.
+* @adambarber

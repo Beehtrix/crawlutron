@@ -1,0 +1,43 @@
+{
+  "version": 1,
+  "disable_existing_loggers": false,
+  "formatters": {
+    "json": {
+      "()": "crawlutron.runtime.logging_config._JsonFormatter"
+    }
+  },
+  "filters": {
+    "service": {
+      "()": "crawlutron.runtime.logging_config._ServiceFieldFilter",
+      "service_name": "crawlutron"
+    }
+  },
+  "handlers": {
+    "json_stream": {
+      "class": "logging.StreamHandler",
+      "formatter": "json",
+      "filters": ["service"]
+    }
+  },
+  "root": {
+    "level": "INFO",
+    "handlers": ["json_stream"]
+  },
+  "loggers": {
+    "uvicorn": {
+      "level": "INFO",
+      "propagate": true,
+      "handlers": []
+    },
+    "uvicorn.error": {
+      "level": "INFO",
+      "propagate": true,
+      "handlers": []
+    },
+    "uvicorn.access": {
+      "level": "INFO",
+      "propagate": true,
+      "handlers": []
+    }
+  }
+}

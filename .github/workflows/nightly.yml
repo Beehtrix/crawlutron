@@ -1,0 +1,183 @@
+name: Nightly
+
+on:
+  schedule:
+    - cron: "0 3 * * *"  # Daily at 3am UTC
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  pull-requests: read
+
+concurrency:
+  # A dispatch and the scheduled run are separate groups, so neither cancels
+  # the other; two dispatches still supersede the older one.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'workflow_dispatch' }}
+
+jobs:
+  test:
+    name: Test suite (nightly)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Prepare gate environment
+        uses: $/.github/actions/prepare
+
+      - name: Prepare browser runtime
+        uses: $/.github/actions/prepare-browser
+
+      # The slow docker suite builds and starts the egress topology inside a
+      # 120s per-test clock; warm the images here so the build is not the test.
+      - name: Warm the egress topology images
+        run: |
+          docker compose -f docker-compose.yml -f docker-compose.test.yml build crawlutron egress-proxy api-ingress
+          docker compose -f docker-compose.yml -f docker-compose.test.yml pull origin
+
+      - name: Pre-warm bytecode for the nightly run
+        run: .venv/bin/python -m compileall -q packages/*/src tests scripts
+
+      - name: Run every test (browser, slow, real_pbkdf2) with coverage
+        uses: $/.github/actions/run-tests
+        with:
+          browser: true
+          # No marker deselection: nightly is where the rows no other workflow
+          # runs (browser, slow, real_pbkdf2) share one suite.
+          marker: all
+          # loadfile: the docker topology rows all live in one file, so one worker takes their
+          # module-scoped stack fixture. The fixture's own file lock is what enforces it.
+          dist: loadfile
+
+      - name: Upload coverage data artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: coverage-data-nightly
+          path: .coverage*
+          if-no-files-found: error
+          include-hidden-files: true
+
+      - name: Upload junit artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: junit-nightly
+          path: junit-test-*.xml
+          if-no-files-found: error
+
+      # The egress topology fixture writes the state it reached before it asserts, so a red
+      # run carries the state name the old boolean discarded. always() because that record
+      # only exists when the stack rows ran at all.
+      - name: Upload egress diagnostics artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: egress-diagnostics-nightly
+          path: tmp/egress-diagnostics
+          if-no-files-found: error
+
+  coverage:
+    name: Coverage (nightly)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    if: ${{ always() }}
+    needs: [test]
+    permissions:
+      contents: read
+      pull-requests: read
+      # Codecov tokenless upload; no other nightly job needs this grant.
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Prepare gate environment
+        uses: $/.github/actions/prepare
+
+      - name: Download coverage data
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        if: ${{ always() }}
+        with:
+          name: coverage-data-nightly
+          path: .
+
+      - name: Download junit results
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        if: ${{ always() }}
+        with:
+          name: junit-nightly
+          path: junit/nightly
+
+      - name: Combine coverage data
+        run: .venv/bin/python -m coverage combine
+
+      - name: Generate coverage reports
+        run: .venv/bin/python -m scripts.coverage_reports
+
+      - name: Upload coverage XML to Codecov
+        if: ${{ !cancelled() }}
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32  # v7.2.0
+        with:
+          files: coverage_reports/coverage.xml
+          flags: nightly
+          use_oidc: true
+          fail_ci_if_error: false
+
+      - name: Upload coverage reports artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: coverage-report-nightly
+          path: coverage_reports/
+          if-no-files-found: error
+
+      - name: Upload nightly junit to Codecov
+        if: ${{ !cancelled() }}
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32  # v7.2.0
+        with:
+          files: junit/nightly/junit-test-*.xml
+          flags: nightly
+          report_type: test_results
+          use_oidc: true
+          fail_ci_if_error: false
+  # The failure reporter for nightly: a fixed tracking issue gets one comment
+  # per failed run, never a new card. GITHUB_TOKEN only, no new secret.
+  alert:
+    name: Report a failed nightly
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    needs: [test, coverage]
+    # failure() does not fire on cancellation: a cancelled run stays silent by
+    # design. The concurrency policy keeps scheduled runs un-cancellable.
+    if: ${{ failure() }}
+    permissions:
+      contents: read
+      # One comment on the tracking issue per failed run; nothing else.
+      issues: write
+    steps:
+      - name: Comment the failure on the tracking issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          ISSUE: "1282"
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          failed="$(gh run view "${RUN_URL##*/}" --repo "$GH_REPO" --json jobs \
+            --jq '[.jobs[] | select(.conclusion == "failure") | .name] | join(", ")')"
+          gh issue comment "$ISSUE" --repo "$GH_REPO" \
+            --body "Nightly run failed: ${RUN_URL}"$'\n\n'"Failed jobs: ${failed:-none reported}"

@@ -1,0 +1,51 @@
+{
+  "release-type": "python",
+  "bump-minor-pre-major": true,
+  "packages": {
+    ".": {
+      "package-name": "crawlutron",
+      "component": "crawlutron",
+      "exclude-paths": ["packages/**", "apps/**"]
+    },
+    "packages/crawlutron-admit": {
+      "package-name": "crawlutron-admit",
+      "component": "crawlutron-admit"
+    },
+    "packages/core": {
+      "package-name": "crawlutron-core",
+      "component": "crawlutron-core"
+    },
+    "packages/extract": {
+      "package-name": "crawlutron-extract",
+      "component": "crawlutron-extract"
+    },
+    "packages/mcp": {
+      "package-name": "crawlutron-mcp-sdk",
+      "component": "crawlutron-mcp-sdk"
+    },
+    "packages/rest": {
+      "package-name": "crawlutron-rest",
+      "component": "crawlutron-rest"
+    },
+    "packages/safe-url": {
+      "package-name": "crawlutron-safe-url",
+      "component": "crawlutron-safe-url"
+    },
+    "packages/sdk": {
+      "package-name": "crawlutron-sdk",
+      "component": "crawlutron-sdk"
+    },
+    "apps/cli": {
+      "package-name": "crawlutron-cli",
+      "component": "crawlutron-cli"
+    },
+    "apps/mcp": {
+      "package-name": "crawlutron-mcp",
+      "component": "crawlutron-mcp"
+    },
+    "apps/service": {
+      "package-name": "crawlutron-api",
+      "component": "crawlutron-api"
+    }
+  }
+}

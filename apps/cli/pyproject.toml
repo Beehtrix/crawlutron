@@ -1,0 +1,57 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: FastAPI",
+    "Intended Audience :: Developers",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Internet :: WWW/HTTP",
+    "Topic :: Text Processing :: Markup :: HTML",
+]
+name = "crawlutron-cli"
+version = "0.4.0"
+description = "The Crawlutron CLI app: owns the crawlutron console script"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Adam Barber" }]
+dependencies = [
+    # The CLI is a thin HTTP client for the service; it imports httpx directly
+    # rather than borrowing the SDK's copy, so the pin is declared here.
+    "httpx==0.29.0",
+    # The `crawlutron mcp` subcommand delegates to the MCP app's stdio entry point.
+    "crawlutron-mcp>=0.4.0",
+    # The `crawlutron up` door and DEFAULT_BASE_URL live in core's deployment module.
+    "crawlutron-core>=0.7.0",
+    # The one wire-construction door: base-URL normalisation, the auth header and
+    # the httpx clients live in `crawlutron_sdk.wire`, not in a second copy.
+    "crawlutron-sdk>=0.6.2",
+    # The one URL-redaction door: a refusal never echoes authority userinfo.
+    "crawlutron-safe-url>=0.6.2",
+]
+
+[project.scripts]
+# The `crawlutron` command line: a thin client forwarding to the running service.
+crawlutron = "crawlutron_cli.__main__:main"
+
+[tool.uv.sources]
+crawlutron-mcp = { workspace = true }
+crawlutron-core = { workspace = true }
+crawlutron-sdk = { workspace = true }
+crawlutron-safe-url = { workspace = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/crawlutron_cli"]
+
+[project.urls]
+Homepage = "https://github.com/adambarber/crawlutron"
+Issues = "https://github.com/adambarber/crawlutron/issues"
+Changelog = "https://github.com/adambarber/crawlutron/blob/main/CHANGELOG.md"
+Security = "https://github.com/adambarber/crawlutron/blob/main/SECURITY.md"

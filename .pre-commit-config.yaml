@@ -1,0 +1,320 @@
+# Quality gates for crawlutron. The seven pre-commit-stage hooks run THROUGH
+# scripts/gate_fanout. A local run starts every gate child at once on the first
+# hook and lets each hook wait only on its own child; a CI job runs one hook, so
+# there the engine spawns that hook alone. The commands after each entry's `--`
+# remain the single declaration of what that gate runs.
+#
+# This file lives INSIDE the service and IS the repository's own
+# `.pre-commit-config.yaml`: the service is now its own repository, so pre-commit
+# discovers it natively at this root and `pre-commit run --all-files` needs no
+# `--config` flag.
+#
+# Entries still resolve the service root themselves and still name TWO candidate
+# paths, so this tree also works when it is vendored into a monorepo under
+# `docker/crawlutron/`. That nested branch is LEGACY support, kept deliberately
+# rather than deleted after the extraction: it costs one `for` loop over two
+# candidate directories, it is asserted by execution in both layouts, and it is
+# what lets the tree be vendored back without a second edit. No live tool creates
+# that nesting today (hardstand worktrees nest under ~/.local/share/opencode/
+# worktree), so nothing here should read as the current structure. In a
+# repository that is only ever one layout it would be dead weight, which is why
+# this paragraph is here. `files:` matches both shapes for the same reason - a
+# hook must not fire on a parent repo's OTHER docker services (e.g. `docker/llm/`).
+#
+# `files:` is a TRIGGER, not a list of inputs. Every hook is whole-tree
+# with `pass_filenames: false`, so the trigger decides "should this scan run"
+# not "which files this hook reads." A per-file guess drifts: the old pattern
+# listed .py and the gate configs but not `.gitignore`, so the commit that
+# edited `.gitignore` ran zero hooks (commit 6373dce). This trigger matches any
+# file that belongs to this service in either layout — at the repository root,
+# or nested under a parent repo as `docker/crawlutron/*` — and excludes a
+# parent repo's OTHER docker services.
+#
+# All hook entries share one YAML anchor (`*service_trigger`) so the trigger
+# cannot drift across copies: changing one automatically changes all.
+#
+# All hook entries also share ONE entry preamble, and it is a committed helper
+# rather than a YAML anchor. An anchor can only supply a whole scalar, and each
+# hook has to extend the preamble with its own command, so an anchored prefix is
+# not expressible in YAML; a file is. `scripts/gate` owns the two things the
+# preamble decided: which root is the service (nested under dev-stack as
+# `docker/crawlutron/`, or the repository root after the extraction is a
+# file copy) and which interpreter runs the gate (the service's own pinned
+# `.venv`, never whatever `python3` happens to be on the machine). The entry
+# keeps only the part that cannot move: a file that lives at two different
+# relative paths in the two layouts cannot be named by one relative path from
+# the repository root, which is where pre-commit runs every hook. That behaviour
+# is asserted by EXECUTION -- the contract builds a synthetic repository in each
+# layout and runs the real entry string in it -- not by matching the config text.
+#
+# The entries are still copies of that one-line lookup, because YAML
+# cannot interpolate, so nothing in the file stops them from drifting apart. The
+# contract closes that gap instead: every entry must be byte-identical up to its
+# command, and `scripts/gate` is an enforcement input, so a commit that edits
+# the helper runs the gates.
+#
+# This file is the only place a gate command is written. CI runs each hook by
+# id (`pre-commit run <id> --all-files`) rather than restating ruff, mypy,
+# basedpyright and jscpd, and `make lint` / `make typecheck` invoke hooks by id from here instead
+# of spelling out their own copies. The Makefile did not always: it carried a
+# second `ruff check crawlutron tests scripts` and a bare `mypy` that had already
+# drifted from these in both scope and interpreter, and nothing compared them,
+# because the contract tests covered CI and this file and the Makefile was not
+# one of the things under contract. It is now -- tests/
+# test_makefile_contract.py fails if a recipe runs a gate tool directly, or
+# names a hook id this file does not declare, and the Makefile is in
+# ENFORCEMENT_INPUTS so editing it re-runs every gate below.
+#
+# These gates are ergonomics, not enforcement: CI's required status check is the
+# authority. Their value is that each one is whole-tree and fast, so a violation
+# surfaces while the change is still in context. `language: system` means no
+# hook environment is downloaded, no package index is contacted, and the
+# project's own pinned tools (installed in the service venv) are what runs.
+#
+# ruff format joined the gates once the tree was actually format-clean, which
+# is the condition this comment used to name as a precondition. It was absent
+# because the tree carried formatting debt and a hook that fails every commit
+# trains people to bypass the gate -- both true, and both reasons to clear the
+# debt rather than to keep declining the check. The debt was then cleared in
+# full, so the check could be added without failing anyone.
+#
+# The point is that formatting stopped being a convention. With no hook, it was
+# maintained by whoever happened to run `ruff format` and nobody noticed when
+# they did not: twenty-one files had drifted, and the fix was a hand sweep
+# rather than anything that stopped the next one. A gate that only exists once
+# the debt is paid is worth having precisely because the debt was paid.
+repos:
+  - repo: local
+    hooks:
+      # An empty git index is the one state where the trigger below cannot fire:
+      # pre-commit skips every hook whose filenames match nothing, so the whole
+      # chain reported success having run nothing (#1876). `always_run` is what
+      # makes that state reachable, and this hook goes FIRST because a skipped
+      # gate suite is upstream of every verdict the hooks below would report.
+      - id: index
+        name: git index is populated
+        entry: >-
+          bash -c 'for d in "$(git rev-parse --show-toplevel)/docker/crawlutron" "$(git rev-parse --show-toplevel)"; do [ -x "$d/scripts/gate" ] && exec bash "$d/scripts/gate" "$@"; done; echo "scripts/gate not found in either layout" >&2; exit 1' gate
+          .venv/bin/python -m scripts.index_gate
+        language: system
+        files: &service_trigger ^(docker/crawlutron/|(?!docker/))
+        pass_filenames: false
+        always_run: true
+        stages: [pre-commit]
+
+      # Generated documents are pure functions of the tree. This hook runs FIRST
+      # and outside the fanout: the render must finish before any gate child starts,
+      # or the battery reads a stale render and the first commit reds.
+      - id: generated-docs
+        name: generated documents match the tree
+        entry: >-
+          bash -c 'for d in "$(git rev-parse --show-toplevel)/docker/crawlutron" "$(git rev-parse --show-toplevel)"; do [ -x "$d/scripts/gate" ] && exec bash "$d/scripts/gate" "$@"; done; echo "scripts/gate not found in either layout" >&2; exit 1' gate
+          .venv/bin/python -m scripts.fix_generated_docs_hook
+        language: system
+        files: *service_trigger
+        pass_filenames: false
+        stages: [pre-commit]
+
+      # Whole-tree style/safety lint. The ruff config in the service's
+      # pyproject.toml is the single style source of truth; inline noqa is
+      # banned by project rule.
+      - id: ruff
+        name: ruff check
+        entry: >-
+          bash -c 'for d in "$(git rev-parse --show-toplevel)/docker/crawlutron" "$(git rev-parse --show-toplevel)"; do [ -x "$d/scripts/gate" ] && exec bash "$d/scripts/gate" "$@"; done; echo "scripts/gate not found in either layout" >&2; exit 1' gate
+          .venv/bin/python -m scripts.gate_fanout ruff -- .venv/bin/python -m ruff check {{SCAN_ROOTS}}
+        language: system
+        files: *service_trigger
+        pass_filenames: false
+        stages: [pre-commit]
+
+      # Formatter as a gate, not as advice. `check` rather than a bare
+      # invocation so the hook reports drift instead of silently rewriting the
+      # tree on the way past: an auto-fixing hook would commit other people's
+      # changes to their files, and this one is scoped whole-tree so a violation
+      # is visible while the change that caused it is still in context.
+      - id: ruff-format
+        name: ruff format
+        entry: >-
+          bash -c 'for d in "$(git rev-parse --show-toplevel)/docker/crawlutron" "$(git rev-parse --show-toplevel)"; do [ -x "$d/scripts/gate" ] && exec bash "$d/scripts/gate" "$@"; done; echo "scripts/gate not found in either layout" >&2; exit 1' gate
+          .venv/bin/python -m scripts.gate_fanout ruff-format -- .venv/bin/python -m ruff format --check {{SCAN_ROOTS}}
+        language: system
+        files: *service_trigger
+        pass_filenames: false
+        stages: [pre-commit]
+
+      # Third type checker, scoped to the files being committed. Mypy is the
+      # fail gate and Ruff owns style; this one exists because basedpyright
+      # finds annotation lies both declared gates miss -- a `regex.Pattern`
+      # passed where `re.Pattern[str]` was declared, a symbol imported from the
+      # wrong module, a `urllib.error` reference that only resolved because
+      # another import happened to bind the submodule. Mypy passes those because
+      # the `regex` package is untyped in its config and degrades the value to
+      # Any.
+      #
+      # The hook runs basedpyright directly -- no wrapper. A raw exit code IS
+      # the gate: any finding fails the commit, and basedpyright fails close
+      # where pyright passed empty (a config whose include matches nothing
+      # reports "does not exist" and exits 3 instead of "0 errors"), so the
+      # whole-tree analysis cannot silently analyze nothing. `--pythonpath` pins
+      # the interpreter to the service venv, the one the gates actually run.
+      #
+      # Cost is ~2.8s of analysis with none of the pytest startup the old
+      # budget-test wrapper paid.
+      - id: basedpyright
+        name: basedpyright whole tree (zero annotation lies)
+        entry: >-
+          bash -c 'for d in "$(git rev-parse --show-toplevel)/docker/crawlutron" "$(git rev-parse --show-toplevel)"; do [ -x "$d/scripts/gate" ] && exec bash "$d/scripts/gate" "$@"; done; echo "scripts/gate not found in either layout" >&2; exit 1' gate
+          .venv/bin/python -m scripts.gate_fanout basedpyright -- .venv/bin/basedpyright --pythonpath .venv/bin/python
+        language: system
+        files: *service_trigger
+        pass_filenames: false
+        stages: [pre-commit]
+
+      # Copy/paste detection is a design gate. The wrapper reads jscpd JSON and
+      # requires a non-empty scan; the command-line thresholds below are the only
+      # threshold source, and a duplicate at that floor is a finding with no
+      # exemption path.
+      #
+      # The gate is ONE whole-repo invocation (every root handed to jscpd at
+      # once), so a clone spanning two roots is seen by the same scan that sees a
+      # within-root pair. At floor 2/30 the whole repo measures ZERO pairs; the
+      # floor is the single-invocation floor.
+      #
+      # min-LINES stays 2 (a 3-line floor would hide 2-line clones); the tightening
+      # axis is min-TOKENS, and the floor ratchets only down.
+      - id: jscpd
+        name: jscpd single whole-repo invocation (2 lines / 30 tokens, zero tolerance)
+        entry: >-
+          bash -c 'for d in "$(git rev-parse --show-toplevel)/docker/crawlutron" "$(git rev-parse --show-toplevel)"; do [ -x "$d/scripts/gate" ] && exec bash "$d/scripts/gate" "$@"; done; echo "scripts/gate not found in either layout" >&2; exit 1' gate
+          .venv/bin/python -m scripts.gate_fanout jscpd -- .venv/bin/python -m scripts.jscpd_gate all
+          --min-lines 2
+          --min-tokens 30
+          --threshold 0
+        language: system
+        files: *service_trigger
+        pass_filenames: false
+        stages: [pre-commit]
+
+      # Type gate: catches the stringly-typed-identity class statically, and is
+      # the same command CI runs. No path argument: `mypy.ini`'s `files` is the
+      # scope, and this hook restating it as `mypy crawlutron` is how a second checker
+      # scope silently grew without the hook's gate covering it.
+      - id: mypy
+        name: mypy
+        entry: >-
+          bash -c 'for d in "$(git rev-parse --show-toplevel)/docker/crawlutron" "$(git rev-parse --show-toplevel)"; do [ -x "$d/scripts/gate" ] && exec bash "$d/scripts/gate" "$@"; done; echo "scripts/gate not found in either layout" >&2; exit 1' gate
+          .venv/bin/python -m scripts.gate_fanout mypy -- .venv/bin/python -m mypy
+        language: system
+        files: *service_trigger
+        pass_filenames: false
+        stages: [pre-commit]
+
+      # Dead-code gate: vulture, an existing library rather than a hand-rolled
+      # detector. Bare by rule -- no ignore-names, no excludes, no whitelist
+      # file, no ignore-decorators: a finding is fixed in the code or it is not
+      # fixed. The floor is 90, the strictest band this tree holds green without
+      # suppression, because the 60 band reports only names consumed by
+      # dispatch no usage analysis can see -- pydantic wire fields and
+      # validators, pytest fixtures and collected test names, http.server
+      # handler methods, FastAPI route registration. Every real finding the
+      # 60-band triage surfaced was cleaned instead: dead helpers deleted, the
+      # never-recorded pause metric removed end to end, MAX_RATE_LIMIT_RPS
+      # wired as the model's le= source of truth, and one silently-skipped
+      # test (a near-miss name pytest never collected) renamed and restored.
+      - id: vulture
+        name: vulture dead code (min-confidence 90, zero tolerance)
+        entry: >-
+          bash -c 'for d in "$(git rev-parse --show-toplevel)/docker/crawlutron" "$(git rev-parse --show-toplevel)"; do [ -x "$d/scripts/gate" ] && exec bash "$d/scripts/gate" "$@"; done; echo "scripts/gate not found in either layout" >&2; exit 1' gate
+          .venv/bin/python -m scripts.gate_fanout vulture -- .venv/bin/python -m vulture {{SCAN_ROOTS}} --min-confidence 90
+        language: system
+        files: *service_trigger
+        pass_filenames: false
+        stages: [pre-commit]
+
+      # Lints GitHub workflow files for insecure tokens, shell injection, and
+      # other supply-chain risks. actionlint-py pins the binary; shellcheck-py
+      # validates shell in workflow `run:` blocks. Both are dev-extra pins.
+      - id: actionlint
+        name: actionlint whole-workflow lint (zero tolerance)
+        entry: >-
+          bash -c 'for d in "$(git rev-parse --show-toplevel)/docker/crawlutron" "$(git rev-parse --show-toplevel)"; do [ -x "$d/scripts/gate" ] && exec bash "$d/scripts/gate" "$@"; done; echo "scripts/gate not found in either layout" >&2; exit 1' gate
+          .venv/bin/python -m scripts.gate_fanout actionlint -- .venv/bin/actionlint -shellcheck .venv/bin/shellcheck -ignore '\$/\.github'
+        language: system
+        files: *service_trigger
+        pass_filenames: false
+        stages: [pre-commit]
+
+      # The lockfile is a build input every image and CI install trusts; a stale one
+      # installs a graph the manifests no longer declare.
+      - id: lock
+        name: uv lock freshness (the manifest and the lock agree)
+        entry: >-
+          bash -c 'for d in "$(git rev-parse --show-toplevel)/docker/crawlutron" "$(git rev-parse --show-toplevel)"; do [ -x "$d/scripts/gate" ] && exec bash "$d/scripts/gate" "$@"; done; echo "scripts/gate not found in either layout" >&2; exit 1' gate
+          .venv/bin/python -m scripts.gate_fanout lock -- uv lock --check
+        language: system
+        files: *service_trigger
+        pass_filenames: false
+        stages: [pre-commit]
+
+      # Zizmor audits every workflow file for insecure triggers, cache poisoning,
+      # dependabot cooldowns, and other supply-chain risks. Runs whole-tree so a
+      # new workflow is caught the first time it is committed. No suppressions:
+      # every finding is fixed in the workflow or it does not land.
+      - id: zizmor
+        name: zizmor whole-tree workflow audit (zero tolerance)
+        entry: >-
+          bash -c 'for d in "$(git rev-parse --show-toplevel)/docker/crawlutron" "$(git rev-parse --show-toplevel)"; do [ -x "$d/scripts/gate" ] && exec bash "$d/scripts/gate" "$@"; done; echo "scripts/gate not found in either layout" >&2; exit 1' gate
+          .venv/bin/python -m scripts.gate_fanout zizmor -- uvx "zizmor@1.32.0" . --collect all
+        language: system
+        files: *service_trigger
+        pass_filenames: false
+        stages: [pre-commit]
+
+      # pin-verify reads the one version registry and refuses any workflow pin that
+      # drifted from it. Offline by design; `pin-verify refresh` peels tags upstream.
+      - id: pin-verify
+        name: pin-verify registry check (offline)
+        entry: >-
+          bash -c 'for d in "$(git rev-parse --show-toplevel)/docker/crawlutron" "$(git rev-parse --show-toplevel)"; do [ -x "$d/scripts/gate" ] && exec bash "$d/scripts/gate" "$@"; done; echo "scripts/gate not found in either layout" >&2; exit 1' gate
+          .venv/bin/python -m scripts.pin_verify check
+        language: system
+        files: *service_trigger
+        pass_filenames: false
+        stages: [pre-commit]
+
+      - id: workflow-input
+        name: workflow input drift
+        entry: >-
+          bash -c 'for d in "$(git rev-parse --show-toplevel)/docker/crawlutron" "$(git rev-parse --show-toplevel)"; do [ -x "$d/scripts/gate" ] && exec bash "$d/scripts/gate" "$@"; done; echo "scripts/gate not found in either layout" >&2; exit 1' gate
+          .venv/bin/python -m scripts.gate_fanout workflow-input -- .venv/bin/python -m scripts.workflow_input_gate
+        language: system
+        files: *service_trigger
+        pass_filenames: false
+        stages: [pre-commit]
+      # The repo rule "every commit cites an issue" was convention-only (#492): none of
+      # the pre-commit-stage hooks reads the message. This one does, at commit-msg stage.
+      - id: commit-citation
+        name: commit message laws (citation, format, schema, trailer, author)
+        entry: >-
+          bash -c 'for d in "$(git rev-parse --show-toplevel)/docker/crawlutron" "$(git rev-parse --show-toplevel)"; do [ -x "$d/scripts/gate" ] && exec bash "$d/scripts/gate" "$@"; done; echo "scripts/gate not found in either layout" >&2; exit 1' gate
+          .venv/bin/python -m scripts.commit_citation_gate
+        language: system
+        # No `files:` trigger: a commit-msg hook receives the MESSAGE FILE, not
+        # changed filenames, so the service trigger only ever SUPPRESSED this
+        # hook for non-service commits (#588) -- a bad message passed unseen.
+        pass_filenames: true
+        stages: [commit-msg]
+
+      # The full randomized battery: commit admission includes BEHAVIOR, not
+      # only tree shape. One pytest invocation runs at pre-commit — this child
+      # IS the whole suite, subsuming the retired invariants-subset child.
+      - id: battery
+        name: full randomized battery (commit admission control)
+        entry: >-
+          bash -c 'for d in "$(git rev-parse --show-toplevel)/docker/crawlutron" "$(git rev-parse --show-toplevel)"; do [ -x "$d/scripts/gate" ] && exec bash "$d/scripts/gate" "$@"; done; echo "scripts/gate not found in either layout" >&2; exit 1' gate
+          .venv/bin/python -m scripts.gate_fanout battery -- .venv/bin/python -m pytest -q
+        language: system
+        files: *service_trigger
+        pass_filenames: false
+        stages: [pre-commit]
